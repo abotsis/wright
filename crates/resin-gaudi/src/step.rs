@@ -343,6 +343,9 @@ struct Debug {
     every: usize,
     /// `RESIN_STEP_SYNC_RECIPES`: wait for the stream after each launch of these recipe handles (comma-separated)
     recipes: Vec<i32>,
+    /// `RESIN_STEP_PROF=1`: time each launch on the device (now -> launch -> sync -> elapsed) and print
+    /// `PROF\t<recipe_handle>\t<us>`; the caller maps the handle to a name via the compile order
+    prof: bool,
 }
 
 fn debug() -> &'static Debug {
@@ -361,7 +364,30 @@ fn debug() -> &'static Debug {
                     .collect()
             })
             .unwrap_or_default(),
+        prof: std::env::var("RESIN_STEP_PROF").map(|v| v == "1").unwrap_or(false),
     })
+}
+
+/// One `PROF` line per launch. `RESIN_STEP_PROF_DIR=<dir>` writes `prof.<pid>.tsv` per rank instead of stderr:
+/// four ranks sharing one stderr interleave their lines, and a reader that keeps only whole lines loses ~85% of
+/// them, which is why the first decode decompositions could not be trusted. Per-rank files have no such loss.
+fn prof_line(recipe: i32, us: f64) {
+    use std::io::Write;
+    static SINK: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let sink = SINK.get_or_init(|| {
+        let dir = std::env::var("RESIN_STEP_PROF_DIR").ok()?;
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = format!("{dir}/prof.{}.tsv", std::process::id());
+        std::fs::File::create(path).ok().map(std::sync::Mutex::new)
+    });
+    match sink {
+        Some(file) => {
+            if let Ok(mut f) = file.lock() {
+                let _ = writeln!(f, "PROF\t{recipe}\t{us:.1}");
+            }
+        }
+        None => eprintln!("PROF\t{recipe}\t{us:.1}"),
+    }
 }
 
 const FENCE_SLOT: c_int = 63;
@@ -453,8 +479,14 @@ impl Stream for CardStream<'_> {
             self.check(status, || format!("bindings of recipe {recipe}"))?;
         }
         // SAFETY: the recipe is valid by `CardStream::new`.
+        let t0 = if self.debug.prof { Some(std::time::Instant::now()) } else { None };
         let status = unsafe { (self.glue.launch)(recipe) };
         self.check(status, || format!("launch of recipe {recipe}"))?;
+        if let Some(t0) = t0 {
+            // the sync waits for this (and only this, since the stream is empty before t0) launch: the device time
+            self.glue.sync()?;
+            prof_line(recipe, t0.elapsed().as_secs_f64() * 1e6);
+        }
         if self.debug.recipes.contains(&recipe) {
             self.glue.sync()?;
         }
@@ -1334,7 +1366,7 @@ mod tests {
                 out.extend(ix.get(..counts.ix[ri]).ok_or(())?);
                 out.push(match all {
                     Some(all) if !counts.cand => all,
-                    _ => radix[usize::from(counts.radix[ri])].ok_or(())?,
+                    _ => radix[usize::from(counts.pfsel[ri])].ok_or(())?,
                 });
             }
             out.push(-1);
@@ -1429,7 +1461,7 @@ mod tests {
                                             sparse: bits & 1 != 0,
                                             cand: bits & 2 != 0,
                                             ixc: n_ixc,
-                                            radix: [bits & 4 != 0, bits & 4 == 0],
+                                            pfsel: [bits & 4 != 0, bits & 4 == 0],
                                             ix: [n_ix, 4 - n_ix],
                                             ..Counts::default()
                                         };
@@ -1437,8 +1469,8 @@ mod tests {
                                             u64::from(counts.sparse),
                                             u64::from(counts.cand),
                                             counts.ixc as u64,
-                                            u64::from(counts.radix[0]),
-                                            u64::from(counts.radix[1]),
+                                            u64::from(counts.pfsel[0]),
+                                            u64::from(counts.pfsel[1]),
                                             counts.ix[0] as u64,
                                             counts.ix[1] as u64,
                                         ];
