@@ -155,7 +155,7 @@ Wright has these features:
 
 Wright has these limits:
 
-- Wright has no vision tower. It does not accept images or video.
+- The vision tower is untested except on Qwen3.8-27B. Other models do not accept images or video.
 - The Qwen3.5 models run on one card. Qwen3.8-27B runs on 1, 2, 4 or 8 cards, and on 1 card only with `-f oldqwen`.
 - The full Mistral-Large-4 model needs 8 cards. On 4 cards, its weights do not fit in card memory.
 - GLM-5.3-Flash needs 4 or 8 cards.
@@ -1531,8 +1531,10 @@ load, `systemctl status wright` shows the step and its progress.
 - `/health` tells you that the server is running. The server only listens after its weights load.
 - `/v1/models` gives the model ID, the context and output token limits, and the capabilities of
   the model: tool calls, reasoning, the `reasoning_effort` values that the model takes
-  (`thinking_levels`), prompt caching, vision, and the input and output modalities. A client can
-  use this data to configure itself.
+  (`thinking_levels`), prompt caching, vision, and the input and output modalities. The context
+  limit is published as both `max_context_tokens` and `max_model_len`, the second being the name
+  vLLM uses and the one OpenAI-compatible clients already probe for. A client can use this data
+  to configure itself.
 - `/metrics` gives Prometheus metrics, which include the draft accept rate. Read
   [`docs/metrics.md`](docs/metrics.md).
 

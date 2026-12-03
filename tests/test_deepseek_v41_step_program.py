@@ -109,11 +109,13 @@ def model(nranks: int):
             layer["attn_dense"] = op("x", "d")
             if out:
                 layer["out_dense"] = op("o", "d")
-        if ix:
-            layer["ix"] = ops(ix)
-            layer["sel"] = {key: op("s") for key in sel}
-        if ixc:
-            layer["ixc"] = ops(ixc)
+        if ix:  # the tiled chain: each group's score launches, its block maxima or mask, then its merge
+            layer["ixp"] = ops(ix)
+            layer["ixc2"] = ops(ix + 1)
+            layer["ixc_tail"] = [op("s")]
+        if ixc:  # the sparse reindex path
+            layer["ixsp"] = ops(ixc)
+            layer["ixsp_tail"] = [op("s")]
         return layer
 
     prog = SimpleNamespace(
@@ -131,8 +133,11 @@ def model(nranks: int):
         ],
         inject=op("i", "j"),
         embed=op("tok", "emb"),
+        # a text step's program: the model's own default (`DeepSeekV41Gaudi.embed_img`), no image embed graph
+        embed_img=None,
         head=op("x", "logits"),
         store=op("st", "kv"),
+        ixg=[],
     )
     m.n_layers = len(prog.layers)
     return M, m, prog
@@ -151,8 +156,8 @@ def legacy(m, prog, s, counts: dict, logits=None):
 FLAGS = (
     "sparse",
     "cand",
-    ("radix", 1),
-    ("radix", 2),
+    ("pfsel", 1),
+    ("pfsel", 2),
     ("pf", 1),
     ("pf", 2),
     ("dense", 1),
@@ -201,7 +206,8 @@ def test_the_step_program_makes_the_launch_loops_calls(nranks: int, T: int):
             )
         compared += 1
     assert compared == 2 ** len(FLAGS)
-    # a prefiltered step of layer 3 (no pf selection) takes its all or radix selection: every step runs
+    # `_R_PFSEL` picks between a layer's plain and its prefiltered selection, and the plain one is the
+    # fallback, so every combination of the flags runs
     assert failed == 0
 
 
@@ -253,30 +259,36 @@ def test_bounded_replay_makes_the_launch_loops_calls():
     assert program.calls(r, m._sections(cut, n, "all")) == second
 
 
-def test_a_missing_selection_fails_like_the_launch_loop():
+def test_a_missing_arm_falls_back_to_the_plain_one():
+    """b698b9d: the rows arm emits ONLY `ixp`/`ixpf`, so a step whose fill sets `cand` (above 16384 visible
+    keys) has no candidate arm to take. The program falls back to arm 0, the plain one -- that is what makes
+    the rows score run whatever the fill's flags say -- while the launch loop below still raises KeyError for
+    the arm that is not there, so the program must equal the loop's calls with the flag off."""
     M, m, prog = model(2)
-    del prog.layers[1]["sel"][
-        "sparse"
-    ]  # a sparse step then has no selection for layer 1
+    for layer in prog.layers:  # a candidate step then has no selection to take
+        layer.pop("ixc2", None)
     s = M.Shape(1, False)
     program = m._step_program(s, prog)
     counts = {flag: False for flag in FLAGS} | {
-        "sparse": True,
+        "sparse": False,
         "cand": True,
         "ixc": 1,
         1: 1,
         2: 1,
     }
+    # the launch loop has no fallback: the arm it is asked for is not in the layer
     assert legacy(m, prog, s, counts) is None
-    with pytest.raises(RuntimeError, match="no arm") as raised:
-        program.calls(registers(M, m, counts, None), m._sections(0, m.n_layers, None))
-    # the embedding, layer 0 and layer 1's attention launch and partial collectives came first
-    assert getattr(raised.value, "issued") > 0
-    counts["sparse"] = False
-    expected = legacy(m, prog, s, counts)
+    # the program takes the plain arm, which is what the loop runs with the flag off
+    plain = {**counts, "cand": False}
     assert (
         program.calls(registers(M, m, counts, None), m._sections(0, m.n_layers, None))
-        == expected
+        == legacy(m, prog, s, plain)
+    )
+    # the sparse flag with no `ixsp` resolves to the plain arm on both sides
+    sparse = {**plain, "sparse": True}
+    assert (
+        program.calls(registers(M, m, sparse, None), m._sections(0, m.n_layers, None))
+        == legacy(m, prog, s, sparse)
     )
 
 

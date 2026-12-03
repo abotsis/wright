@@ -63,9 +63,12 @@ class DeepSeekV41GaudiRunner:
         parent_capacity: int | None = None,
         num_layers: int | None = None,
         engram: str = "card",
+        media: bool = False,
+        engram_prewarm: bool = True,
         draft_tokens: int = 0,
         replay: int | None = None,
         defer_cache: bool = False,
+        prefill_chunk_size: int = PREFILL_CHUNK_SIZE,
         native_ranks=None,
         log=info,
     ) -> None:
@@ -83,6 +86,7 @@ class DeepSeekV41GaudiRunner:
         self.replay = replay
         if max_batch_size > MAX_BATCH:
             raise ValueError(f"max_batch_size exceeds {MAX_BATCH}")
+        self.prefill_chunk_size = prefill_chunk_size
         self.groups = groups
         self.native_ranks = native_ranks
         if native_ranks is not None:
@@ -141,8 +145,13 @@ class DeepSeekV41GaudiRunner:
         self.model = DeepSeekV41Gaudi(
             self.device, checkpoint, cfg, capacity=self._fit, max_seq_len=max_seq_len, rank=rank, nranks=nranks,
             layers=num_layers, engram=engram, barrier=barrier, log=log if rank == 0 else (lambda *_: None),
-            dspark=speculative, replay=replay, defer_cache=True,
+            dspark=speculative, replay=replay, defer_cache=True, engram_prewarm=engram_prewarm,
+            media=media, max_batch_size=max_batch_size,
         )  # fmt: skip
+        self.media = media
+        self.checkpoint = str(checkpoint)  # the tower loads its weights from here, on first use
+        self._tower = None  # built on the first image, so a text server never loads it
+        self._prepared = {}  # media digest -> ImagePrompt, so a chunked prompt runs the tower once
         if barrier is not None:
             barrier()
         self.vocab_size = cfg.vocab_size
@@ -205,8 +214,8 @@ class DeepSeekV41GaudiRunner:
             self.cache_layout, resource="DeepSeek-V4.1-Flash Gaudi cache"
         )
         self.runner_config = RunnerConfig(
-            max_batch_tokens=PREFILL_CHUNK_SIZE,
-            prefill_chunk_size=PREFILL_CHUNK_SIZE,
+            max_batch_tokens=self.prefill_chunk_size,
+            prefill_chunk_size=self.prefill_chunk_size,
             continuation_prefill=True,
             cache_write_lookahead_tokens=self.lookahead,
             draft_tokens=self.speculative_tokens,
@@ -225,13 +234,70 @@ class DeepSeekV41GaudiRunner:
         # release
         self.executor = build_executor(self)
         self.forward = self.executor.forward
+        if self.media:
+            # innermost, so the diagnostic wrappers below still see one call
+            self.forward = self._forward_media
+        if __import__("os").environ.get("RESIN_DS41_TIMINGS"):
+            import time as _t
+            _fwd = self.forward
+            def _timed_forward(plan, *args, **kwargs):
+                t0 = dict(self.executor.timings)
+                w0 = _t.perf_counter()
+                out = _fwd(plan, *args, **kwargs)
+                w1 = _t.perf_counter()
+                t1 = self.executor.timings
+                d = {k: round((t1[k] - t0[k]) / 1e6, 1) for k in t1}
+                d["wall"] = round((w1 - w0) * 1e3, 1)
+                d["phase"] = str(getattr(plan, "phase", "?"))
+                print(f"TIMINGS {d}", flush=True)
+                return out
+            self.forward = _timed_forward
+        if __import__("os").environ.get("RESIN_DS41_IXCAP"):
+            _fwd2 = self.forward
+            _os = __import__("os")
+            _flag = _os.environ.get("RESIN_DS41_IXCAP_FLAG", "")
+            def _cap_forward(plan, *args, **kwargs):
+                out = _fwd2(plan, *args, **kwargs)
+                if _flag and _os.path.exists(_flag):
+                    _ph = str(getattr(plan, "phase", "")).upper()
+                    if "PREFILL" in _ph:
+                        self.model.dump_full("prefill")
+                    elif "DECODE" in _ph:
+                        _os.remove(_flag)
+                        self.model.dump_full("dec0")
+                return out
+            self.forward = _cap_forward
         self.enqueue = self.executor.enqueue
+        if self.media:
+            # `enqueue` is wrapped too: a distributed step (`enqueue_distributed`) never calls
+            # `forward`, and an unwrapped enqueue would run its first step with whatever mask the
+            # last step of the previous plan left in the executor. Wrapped on the runner, because
+            # the executor's own attribute is read-only.
+            self.enqueue = self._wrap_enqueue(self.enqueue)
         self.release = self.executor.release
         self.metrics_snapshot = self.executor.metrics_snapshot  # the Engine's metrics, no Python
         self._speculation = _NativeStats(self.executor, self._speculation)
         if self.native_ranks is not None:
             self.executor.attach_ranks(self.native_ranks)
         self.compiles_at_start = self._compiles_seen = self.device.compile_count
+        if __import__("os").environ.get("RESIN_DS41_DUMP"):
+            import threading
+            import time as _t
+            _dump_path = __import__("os").environ.get("RESIN_DS41_DUMP_PATH", "")
+            if _dump_path:
+                def _dump_loop():
+                    p = _dump_path
+                    last = 0
+                    while True:
+                        try:
+                            m = __import__("os").path.getmtime(p)
+                            if m > last:
+                                last = m
+                                self.model.dump_step("req")
+                        except FileNotFoundError:
+                            pass
+                        _t.sleep(0.5)
+                threading.Thread(target=_dump_loop, daemon=True).start()
 
     @property
     def kv_pool_bytes(self) -> int:
@@ -283,6 +349,187 @@ class DeepSeekV41GaudiRunner:
             spec_accepted_tokens=self._speculation.accepted,
             spec_verify_rows=self._speculation.blocks,
         )
+
+    def _prepare_media(self, plan) -> None:
+        """Set this step's image mask, and upload its splice if the step carries one.
+
+        Three separate things, with three different scopes - the fault this replaced was
+        conflating them, which made a chunk that holds no image splice the previous chunk's
+        features into its own columns:
+
+        * the **mask** is every image of every row's prompt, on **every** step, prefill or decode.
+          A later chunk's n-gram look-back reaches the earlier images' tokens through the cache,
+          and every decode step after an image looks back into it. It comes from the payload's own
+          `images` - `(start, len(types))` - so it costs nothing and never runs the tower.
+        * the **splice** is every row whose prefill chunk holds part of an image, its table in the
+          **row's own columns**: a prefill row is its own pass on the card at step column 0
+          (`gaudi_ds41.rs`: `prefill_row` pushes column 0), so the kernel's index space is the
+          row, not the concatenated step. (Decode is the other way round - `decode_pass` pushes
+          `r` as the column - but a decode step never splices.) A chunk that holds no part of an
+          image uploads nothing and takes the plain embed graph - `clear_splices()`, which is what
+          selects it.
+        * the **tower** runs only for a chunk that splices, cached per payload digest. Running it
+          to build the mask would put a launch on every decode step of every image prompt.
+
+        Several rows of one step may splice. A prefill row is **its own pass** on the card - the
+        executor runs a row's chunks at step column 0 - so each splicing row's table is in its
+        own columns, the rows' features pack into `img` in step order and each table's `off` is
+        renumbered into that block, and the executor uploads a row's table **inside** that row's
+        pass, ahead of the step program in the same `run_sequence` - never as a submit of its
+        own, because the runtime's stream is thread-local and the server submits steps from more
+        than one thread, so a separate submit is unordered against the pass (a row of a 4-row
+        step read the previous row's features; measured). Two users sending an image at once is
+        two tables, not a refusal. Every span is
+        declared to the engine as an atomic prefill span, so the planner keeps each whole inside
+        one row; the per-chunk intersection is a safety net for a prefix-cache restore, which can
+        begin a chunk anywhere. The reference requires an image span inside one chunk (``assert
+        start_pos == 0``).
+        """
+        import numpy as np
+
+        media = getattr(plan, "media", None) or []
+        rows = [r for r, m in enumerate(media) if m is not None]
+        if not rows:
+            self.executor.clear_media()
+            return
+        prefill = "PREFILL" in str(getattr(plan, "phase", "")).upper()
+        # the mask, from the payload: no tower, no recipe, nothing that can compile mid-decode
+        mask = [
+            (r, int(image.start), len(image.types))
+            for r in rows
+            for image in media[r].images
+        ]
+        self.executor.set_media(mask)
+        if not prefill:
+            self.executor.clear_splices()
+            return
+        from resin_models_gaudi.deepseek_v41.media import (
+            prepare_image_prompt,
+            splice_spans,
+            tower_from_checkpoint,
+        )
+
+        splices = []
+        for r in rows:
+            start = int(plan.context_lengths[r])
+            chunk = int(plan.token_indptr[r + 1] - plan.token_indptr[r])
+            # does this chunk hold any part of any of the row's images? decidable from the payload
+            if not any(
+                max(image.start, start) < min(image.start + len(image.types), start + chunk)
+                for image in media[r].images
+            ):
+                continue
+            prompt = self._prepared.get(media[r].digest)
+            if prompt is None:
+                if self._tower is None:
+                    raw = json.loads((Path(self.checkpoint) / "config.json").read_text())
+                    self._tower = tower_from_checkpoint(self.checkpoint, raw, device=self.device)
+                prompt = prepare_image_prompt(media[r], self._tower)
+                # a prompt's chunks are consecutive, so one or two entries cover the prompt in
+                # flight; more than that is a previous request's 13 MB of features
+                self._prepared[media[r].digest] = prompt
+                while len(self._prepared) > 2:
+                    self._prepared.pop(next(iter(self._prepared)))
+            piece = splice_spans(prompt, start, chunk)
+            if not piece.empty:
+                # the row's own columns: a prefill row runs as its own pass at step column 0,
+                # so the kernel's index space is the row, not the concatenated step
+                splices.append((r, piece.spans, piece.features))
+        if not splices:
+            # nothing to splice in this chunk: the plain embed graph, which is a copy
+            self.executor.clear_splices()
+            return
+        # the rows' features pack into `img` in step order and every table's `off` is renumbered
+        # into that block; each table stays in its row's own columns, and the executor uploads
+        # it inside that row's pass (ahead of the step program, same stream)
+        splices.sort(key=lambda splice: splice[0])
+        tables, blocks, off = {}, [], 0
+        for r, spans, features in splices:
+            table = np.zeros(self.model.io["img_span_len"], np.int32)
+            table[0] = len(spans)
+            for i, (first, count, at) in enumerate(spans):
+                table[3 * (i + 1) : 3 * (i + 2)] = (first, count, off + at)
+            tables[r] = table
+            blocks.append(features)
+            off += len(features)
+            if off > self.model.io["img_shape"][1]:
+                # the `img` buffer is (hidden, img_columns) - `max(TMAX, max_batch_size x
+                # max_image_tokens)`, 8192 columns at the serving preset - and the graph declares
+                # it at exactly that width: a block past it would read outside the tensor and the
+                # kernel would silently splice nothing (measured: the row's embed came back zeros
+                # and the model answered as if there were no image). Refuse by name instead.
+                raise NotImplementedError(
+                    f"{off} packed image columns for this step exceed the {self.model.io['img_shape'][1]}-column "
+                    "`img` buffer: split the batch or the chunk"
+                )
+            # a checksum of the features, so a gate can tell "the tower produced different
+            # features for the same image" from "the same features were spliced and the model
+            # answered differently" - the two are indistinguishable from the answers alone
+            __import__("logging").getLogger("wright").info(
+                f"[media] row {r}: {len(spans)} span(s) at row columns "
+                f"{[s[0] for s in spans]}+{[s[1] for s in spans]} (chunk "
+                f"{plan.context_lengths[r]}+{plan.token_indptr[r + 1] - plan.token_indptr[r]}): "
+                f"{len(mask)} masked; features {media[r].digest[:8]} "
+                f"|.|1 {float(np.abs(features).sum()):.6e} "
+                f"max {np.abs(features).max():.4e}"
+            )
+        # `img` is a (hidden, T) device tensor, so its host array is (T, hidden): the packed
+        # features go in the first rows (one per spliced column, in span order) and the kernel
+        # reads exactly those rows - through the table's [off, off + count) - so only the packed
+        # rows are uploaded, not a whole T-sized block.
+        features = (
+            blocks[0] if len(blocks) == 1 else np.ascontiguousarray(np.concatenate(blocks, axis=0))
+        )
+        # The executor uploads each splicing row's table and features inside that row's pass
+        # (ahead of the step program, same stream), from PINNED host memory the runner keeps
+        # alive for the step (the device copies are async). Two blocks, alternated per step, so
+        # the next step's `_prepare_media` never rewrites a block the device is still reading.
+        hidden = self.model.io["img_shape"][0]
+        words = self.model.io["img_span_len"]
+        hosts = getattr(self, "_splice_hosts", None)
+        if hosts is None or hosts[0][0].shape[0] < len(features) or hosts[0][1].shape[0] < len(tables):
+            hosts = self._splice_hosts = [
+                (
+                    self.device.host_buffer((max(len(features), 1024), hidden), np.float32),
+                    self.device.host_buffer((max(len(tables), 8), words), np.int32),
+                )
+                for _ in range(2)
+            ]
+            self._splice_next = 0
+        self._splice_next ^= 1
+        feature_host, table_host = hosts[self._splice_next]
+        feature_host[: len(features)] = features.reshape(-1, hidden)
+        table_host[:] = 0
+        uploads, table_uploads, at = {}, {}, 0
+        for i, (r, f) in enumerate(zip(tables, blocks)):
+            uploads[r] = (
+                self.model.io["img"] + 4 * at * hidden,
+                feature_host.ctypes.data + 4 * at * hidden,
+                4 * len(f) * hidden,
+            )
+            table_host[i, :] = tables[r]
+            table_uploads[r] = (
+                self.model.io["img_span"],
+                table_host.ctypes.data + 4 * i * words,
+                4 * words,
+            )
+            at += len(f)
+        self.executor.set_media_splices(table_uploads, uploads)
+
+    def _forward_media(self, plan, *args, **kwargs):
+        """``executor.forward`` with this step's mask set and its splice, if any, uploaded first."""
+        self._prepare_media(plan)
+        return self.executor.forward(plan, *args, **kwargs)
+
+    def _wrap_enqueue(self, enqueue):
+        """``executor.enqueue`` with the same preparation: the distributed path never calls
+        ``forward``, and its first step would otherwise inherit the previous plan's mask."""
+
+        def enqueue_media(plan, *args, **kwargs):
+            self._prepare_media(plan)
+            return enqueue(plan, *args, **kwargs)
+
+        return enqueue_media
 
     def bind_resources(self, resources) -> None:
         self._binding.bind_resources(resources)

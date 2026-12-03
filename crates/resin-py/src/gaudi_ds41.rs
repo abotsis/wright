@@ -27,7 +27,9 @@ use resin_gaudi::sampling::{self, PARAMS, TOP_MAX as TOP};
 use resin_gaudi::{ds41, speculative, step};
 
 use crate::cache::CacheLayout;
-use crate::gaudi::{Ds41Context, Ds41Fill, GaudiGlue, GaudiProgram, item};
+use crate::gaudi::{
+    Ds41Context, Ds41Fill, GaudiGlue, GaudiProgram, engram_host_guards, engram_host_slices, item,
+};
 use crate::gaudi_exec::{
     Images, Pinned, ScoreRequest, Scored, Timings, check_paged_plan, post_accept, prompt_columns,
     score_columns, score_position, score_requests, since,
@@ -43,9 +45,15 @@ use crate::{BatchPhase, BatchPlan};
 const R_SPARSE: usize = 0;
 const R_CAND: usize = 1;
 const R_IXC: usize = 2;
-const R_RADIX: [usize; 2] = [3, 4];
+// the prefilter choice per ratio (was the dead radix flag: nothing ever wrote it, and the step program never
+// read it -- the candidate-pruned selection takes it, `Counts::pfsel`)
+const R_PFSEL: [usize; 2] = [3, 4];
 const R_IX: [usize; 2] = [5, 6];
 const R_COLUMN: usize = 7;
+/// 1 when this step's prompt carries an image span: the step program's embed section selects the
+/// splicing graph on it, so a text step launches exactly what it launched before. 20 is a new slot:
+/// 0..19 were all taken (13 is `R_BYTES`, the table image's size).
+const R_MEDIA: usize = 20;
 const R_DENSE: [usize; 2] = [8, 9];
 const R_PF: [usize; 2] = [10, 11];
 /// which host copy of the table image the upload reads (0 or 1)
@@ -62,7 +70,7 @@ pub(crate) const R_KEPT: usize = 17;
 /// prompt logprobs: the first scored column of a download, and its bytes per rank
 pub(crate) const R_SCORE_COL: usize = 18;
 pub(crate) const R_SCORE_BYTES: usize = 19;
-pub(crate) const REGISTERS: usize = 20;
+pub(crate) const REGISTERS: usize = 21;
 
 /// The I/O program's sections.
 const IO_SECTIONS: [&str; 8] = [
@@ -256,13 +264,102 @@ impl Outputs {
     }
 }
 
+/// A cross-chunk Engram prefetch in flight (or ready): a background worker gathers the next prefill
+/// chunk's `eg_emb` into the executor's ring buffer while the current chunk's device submit blocks.
+/// The key (pos0, n, t) plus the exact `before`/`tokens` it gathered let the consuming fill verify the
+/// bytes are the ones it would have gathered itself, then copy them in and skip its own gather.
+struct EgPrefetch {
+    pos0: i64,
+    n: usize,
+    t: usize,
+    before: Vec<i64>,
+    tokens: Vec<i64>,
+    handle: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+/// The next prefill chunk a prefetch should gather: its position, real token count and bucket, plus the
+/// newest tokens before it and its own tokens (all the Engram hash reads).
+struct PrefetchSpec {
+    pos0: i64,
+    n: usize,
+    t: usize,
+    before: Vec<i64>,
+    tokens: Vec<i64>,
+}
+
+/// The next prefill chunk's position-only tables (zero, meta, rope), written ahead into the host copy
+/// that chunk's fill will take (`fill_prep`), so its `fill` skips them. Keyed (sequence, pos0, n, t).
+///
+/// Not yet wired to a caller: `RESIN_DS41_PREP` scaffolding, landed inert so the `fill`/`fill_prep` split is
+/// in place for the next prefill step. Upstream CI runs `clippy -D warnings`, so the dead code is allowed
+/// here by name rather than left to fail the build; remove this attribute when `launch_prep` is called.
+#[allow(dead_code)]
+struct PrepFill {
+    k: usize,
+    sequence: u64,
+    pos0: i64,
+    n: usize,
+    t: usize,
+    handle: Option<std::thread::JoinHandle<Result<(), String>>>,
+}
+
+/// Greatest common divisor (the cache checkpoint alignment is the groups' block-token LCM).
+fn gcd32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// `RESIN_DS41_PF_DEBUG=1`: report every cross-chunk Engram prefetch launch and every consuming fill's
+/// key check, so a prefetch that never fires names the field that failed.
+fn pf_debug() -> bool {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var("RESIN_DS41_PF_DEBUG").is_ok_and(|v| v == "1"))
+}
+
 #[pyclass(module = "resin._resin")]
 pub(crate) struct Ds41Executor {
     glue: Py<GaudiGlue>,
     model: ds41::Model,
     tables: HashMap<(usize, bool), ds41::Tables>,
     cs: [Py<PyArray2<f32>>; 2],
+    /// host Engram lookup tables (per layer: weight/scale mmap views), empty in card mode
+    engram_host: Vec<(Py<PyArray2<u8>>, Py<PyArray2<u8>>)>,
+    /// host-Engram mode: the gather needs each step's newest token on the host, so a continuation
+    /// must harvest its feeding step's sample first (no device-feedback tokens), and decode is serial
+    engram_host_mode: bool,
+    /// cross-chunk Engram prefetch (host mode, prefill only): the in-flight/ready next-chunk gather,
+    /// its reusable layer-major ring buffer, and the runner's switch (`RESIN_DS41_PREFETCH=0` disables)
+    eg_prefetch: Option<EgPrefetch>,
+    eg_ring: Vec<u32>,
+    eg_prefetch_on: bool,
+    /// the next prefill chunk's prepared position tables (`fill_prep`), in flight into its host copy
+    /// (`RESIN_DS41_PREP=1` enables). Inert until wired; see `PrepFill`.
+    #[allow(dead_code)]
+    pf_prep: Option<PrepFill>,
+    #[allow(dead_code)]
+    pf_prep_on: bool,
     context: Py<Ds41Context>,
+    /// The image spans the runner prepared for the next step: `(plan row, first, last)` in
+    /// absolute prompt positions, every image of every row's prompt. They are what masks the
+    /// Engram hash (an image takes no part in an n-gram). The row is part of the key: the mask is
+    /// applied by position and two rows of a batched step share the position axis.
+    media_spans: Vec<(usize, i64, i64)>,
+    /// Whether the row being run splices - which is what selects the splicing embed graph, **not**
+    /// the mask. The mask is on for every step of a prompt that has an image, including the
+    /// chunks that hold none of it; those must take the plain graph, or the kernel re-splices the
+    /// previous chunk's features into this one's columns. Zeroed at allocation too, so a mistaken
+    /// selection copies rather than reads a garbage table. Per row: a prefill row is its own pass
+    /// at step column 0, so `prefill_row` sets it from the row's own table.
+    media_splice: bool,
+    /// This step's splices by plan row: the row's span table (i32, in the **row's own** columns,
+    /// `off` into the packed feature block the runner uploaded) and a one-op program that writes
+    /// it to `img_span` through the ring. The runner uploads the features of every splicing row
+    /// once and cannot reach between the rows of one `forward` call, so the executor uploads
+    /// each row's table itself, right before that row's passes.
+    media_splices: Vec<(usize, Arc<step::Program>)>,
+    media_ok: bool,
     shapes: HashMap<(usize, bool), Shaped>,
     layout: Py<CacheLayout>,
     geometry: Geometry,
@@ -466,6 +563,253 @@ impl Ds41Executor {
             .map_err(PyRuntimeError::new_err)
     }
 
+    /// The next prefill chunk's prefetch spec, predicted by replicating the engine's chunk-end rule
+    /// (`planning.rs::schedule_ready_prefix`): a continuation chunk runs up to `tmax` tokens, but its end
+    /// rounds down to the cache checkpoint alignment (LCM of the groups' block tokens), capped at the
+    /// restorable end (`prefill_length - replay_suffix_tokens`). This matches replay-mode chunks (which
+    /// the replay suffix shortens) as well as whole chunks. The consuming fill still verifies the exact
+    /// tokens before using the bytes, so any residual mismatch only costs a fallback gather.
+    #[allow(clippy::manual_checked_ops)] // the alignment division is guarded by `alignment > 0`
+    fn prefetch_spec(
+        &self,
+        py: Python<'_>,
+        plan: &BatchPlan,
+        r: usize,
+        pos0_next: i64,
+    ) -> Option<PrefetchSpec> {
+        if !self.eg_prefetch_on || plan.phase != BatchPhase::Prefill {
+            return None;
+        }
+        self.model.engram.as_ref()?;
+        let prompt = &plan.prefill_prompt;
+        let p0 = usize::try_from(pos0_next).ok()?;
+        if prompt.is_empty() || p0 >= prompt.len() {
+            return None;
+        }
+        let prefill_len = plan.prefill_lengths[r] as usize;
+        let desired = self.tmax.min(prefill_len.saturating_sub(p0));
+        let mut end = p0 + desired;
+        let layout = self.layout.borrow(py);
+        let kv = layout.inner_native();
+        let alignment = kv.groups().iter().fold(1u32, |a, g| {
+            let b = g.block_tokens().get();
+            a / gcd32(a, b) * b
+        }) as usize;
+        let replay_suffix = kv.replay_suffix_tokens() as usize;
+        let mut restorable = prefill_len;
+        if alignment > 0 {
+            restorable = prefill_len.saturating_sub(replay_suffix.max(1));
+            let checkpoint_end = end.min(restorable) / alignment * alignment;
+            if checkpoint_end > p0 && checkpoint_end < end {
+                end = checkpoint_end;
+            }
+        }
+        let n = end.min(prompt.len()).saturating_sub(p0);
+        if pf_debug() {
+            eprintln!(
+                "[pf] launch-spec: next pos0={pos0_next} p0={p0} desired={desired} end={end} restorable={restorable} alignment={alignment} n={n} prompt_len={}",
+                prompt.len()
+            );
+        }
+        if n == 0 {
+            return None;
+        }
+        let t = self.bucket(n, true).ok()?;
+        let keep = self.engram_n.min(p0);
+        let before = prompt[p0 - keep..p0].iter().map(|&x| i64::from(x)).collect();
+        let tokens = prompt[p0..p0 + n].iter().map(|&x| i64::from(x)).collect();
+        Some(PrefetchSpec { pos0: pos0_next, n, t, before, tokens })
+    }
+
+    /// Spawn the background gather of a predicted next chunk into the ring buffer, to overlap the
+    /// current chunk's blocking device submit. Any prior slot is joined first (its chunk was consumed
+    /// or abandoned), so the ring is free before the worker writes it.
+    fn launch_prefetch(&mut self, py: Python<'_>, spec: PrefetchSpec) -> PyResult<()> {
+        if let Some(prev) = self.eg_prefetch.take()
+            && let Some(handle) = prev.handle
+        {
+            let _ = handle.join();
+        }
+        let engram = match self.model.engram.as_ref() {
+            Some(e) => e.clone(),
+            None => return Ok(()),
+        };
+        let stride = 256 * (engram.n - 1) * engram.heads;
+        let words = engram.layers * self.tmax * stride;
+        if self.eg_ring.len() < words {
+            self.eg_ring = vec![0u32; words];
+        }
+        let per = spec.t * stride * 4;
+        let ring_bytes = engram.layers * per;
+        let ring_addr = self.eg_ring.as_mut_ptr() as usize;
+        // The mmap views are pinned for the runner's lifetime (self.engram_host) and read-only; their
+        // addresses stay valid after the guards drop and outlive the worker (joined before drop/reuse).
+        let guards = engram_host_guards(py, &self.engram_host);
+        let slices = engram_host_slices(&guards)?;
+        let ptrs: Vec<(usize, usize, usize, usize)> = slices
+            .iter()
+            .map(|ht| {
+                (
+                    ht.weight.as_ptr() as usize,
+                    ht.weight.len(),
+                    ht.scale.as_ptr() as usize,
+                    ht.scale.len(),
+                )
+            })
+            .collect();
+        drop(guards);
+        let before = spec.before.clone();
+        let tokens = spec.tokens.clone();
+        let (pos0, t) = (spec.pos0, spec.t);
+        if pf_debug() {
+            eprintln!(
+                "[pf] spawn: pos0={pos0} n={} t={} tmax={}",
+                spec.n, t, self.tmax
+            );
+        }
+        let handle = std::thread::spawn(move || {
+            // SAFETY: the mmap tables (ptrs) are pinned read-only for the runner's lifetime; the ring
+            // (ring_addr) is the executor's own buffer, untouched until this handle is joined. Both
+            // outlive the worker. Only Send addresses cross the boundary; the slices are rebuilt here.
+            let hts: Vec<ds41::HostTable> = ptrs
+                .iter()
+                .map(|&(w, wl, s, sl)| ds41::HostTable {
+                    weight: unsafe { std::slice::from_raw_parts(w as *const u8, wl) },
+                    scale: unsafe { std::slice::from_raw_parts(s as *const u8, sl) },
+                })
+                .collect();
+            let out =
+                unsafe { std::slice::from_raw_parts_mut(ring_addr as *mut u8, ring_bytes) };
+            ds41::engram_prefetch_gather(&engram, &hts, &before, &tokens, pos0, t, out)
+        });
+        self.eg_prefetch = Some(EgPrefetch {
+            pos0: spec.pos0,
+            n: spec.n,
+            t: spec.t,
+            before: spec.before,
+            tokens: spec.tokens,
+            handle: Some(handle),
+        });
+        Ok(())
+    }
+
+    /// Join and validate the in-flight prefetch against this step. Returns the per-layer byte count to
+    /// copy when the ring holds exactly this step's embeddings (same pos0/n/bucket, same `before` and
+    /// tokens, worker succeeded). On a key mismatch the slot is LEFT in place (a replay kept-span fill
+    /// must not discard the next chunk's prefetch); only a matching slot is taken and joined.
+    fn take_ready_prefetch(
+        &mut self,
+        rows: &ds41::Rows<'_>,
+        positions: &[i64],
+        tokens: Option<&[i64]>,
+        shape: (usize, bool),
+    ) -> Option<usize> {
+        let engram = self.model.engram.as_ref()?;
+        let width = (engram.n - 1) * engram.heads;
+        let cur_pos0 = rows.pos0.first().copied().unwrap_or(-1);
+        let debug = pf_debug();
+        let slot = match self.eg_prefetch.as_ref() {
+            Some(slot) => slot,
+            None => {
+                if debug {
+                    eprintln!(
+                        "[pf] miss: no slot in flight (step pos0={cur_pos0} n={} t={} prefill={})",
+                        positions.len(),
+                        shape.0,
+                        shape.1
+                    );
+                }
+                return None;
+            }
+        };
+        let before_ok = rows.before_indptr.len() >= 2 && {
+            let (lo, hi) = (
+                rows.before_indptr[0] as usize,
+                rows.before_indptr[1] as usize,
+            );
+            hi <= rows.before.len() && rows.before[lo..hi] == slot.before[..]
+        };
+        let tokens_ok = tokens
+            .map(|tk| tk.len() >= slot.n && tk[..slot.n] == slot.tokens[..])
+            .unwrap_or(false);
+        let key_ok = shape.1
+            && slot.pos0 == cur_pos0
+            && slot.n == positions.len()
+            && slot.t == shape.0
+            && before_ok
+            && tokens_ok;
+        if !key_ok {
+            if debug {
+                eprintln!(
+                    "[pf] miss: step pos0={cur_pos0} n={} t={} prefill={} | slot pos0={} n={} t={} | prefill_ok={} pos0_ok={} n_ok={} t_ok={} before_ok={} tokens_ok={}",
+                    positions.len(),
+                    shape.0,
+                    shape.1,
+                    slot.pos0,
+                    slot.n,
+                    slot.t,
+                    shape.1,
+                    slot.pos0 == cur_pos0,
+                    slot.n == positions.len(),
+                    slot.t == shape.0,
+                    before_ok,
+                    tokens_ok
+                );
+            }
+            return None;
+        }
+        if debug {
+            eprintln!(
+                "[pf] HIT: pos0={cur_pos0} n={} t={}",
+                positions.len(),
+                shape.0
+            );
+        }
+        // A match: take the slot and join its worker (blocking only for any gather residual).
+        let slot = self.eg_prefetch.take()?;
+        let joined = slot.handle.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("an Engram prefetch worker panicked".into()))
+        });
+        if matches!(joined, Some(Ok(()))) {
+            Some(slot.t * 256 * width * 4)
+        } else {
+            None
+        }
+    }
+
+    /// The host copy for this chunk: the one `launch_prep` prepared, or the next free one. A prepared copy
+    /// that is not the one the alternation expects is dropped (the chunking changed) and the fill runs inline.
+    fn image_for(&mut self, py: Python<'_>, prepared: Option<usize>) -> PyResult<usize> {
+        match prepared {
+            Some(k) if k == self.image.next => {
+                self.image.next ^= 1;
+                Ok(k)
+            }
+            Some(k) => {
+                self.image.used[k] = false;
+                self.take_image(py)
+            }
+            None => self.take_image(py),
+        }
+    }
+
+    /// The next prefill chunk's position-only spec, when `RESIN_DS41_PREP=1` and there is a next chunk.
+    /// `launch_prep` reads only `pos0`/`n`/`t`; the Engram fields belong to `launch_prefetch`.
+    fn prep_spec(&self, ids: &[i64], s: usize, n: usize, p: i64) -> PyResult<Option<PrefetchSpec>> {
+        if !self.pf_prep_on || s + n >= ids.len() {
+            return Ok(None);
+        }
+        let n2 = (ids.len() - (s + n)).min(self.tmax);
+        Ok(Some(PrefetchSpec {
+            pos0: p + n as i64,
+            n: n2,
+            t: self.bucket(n2, true)?,
+            before: Vec::new(),
+            tokens: Vec::new(),
+        }))
+    }
+
     /// The next host copy of the table image, once its last upload is done.
     fn take_image(&mut self, py: Python<'_>) -> PyResult<usize> {
         let k = self.image.next;
@@ -481,6 +825,87 @@ impl Ds41Executor {
         Ok(k)
     }
 
+    /// Spawn the worker writing the next prefill chunk's position-only tables (zero, meta, rope) into
+    /// host copy `k` -- the copy that chunk's fill will take -- so its `fill` skips them
+    /// (`fill_prepped`). The copy's last upload is waited for here (it is the full-chunk pass of the chunk
+    /// before last, done long ago), never by the worker: the worker only touches host memory.
+    fn launch_prep(
+        &mut self,
+        py: Python<'_>,
+        k: usize,
+        spec: &PrefetchSpec,
+        sequence: u64,
+    ) -> PyResult<()> {
+        if self.image.used[k] {
+            let glue = self.glue.get();
+            let (event, spin) = (self.image.events + k as i32, self.spin_ns);
+            let start = Instant::now();
+            py.detach(|| glue.glue.wait(event, spin))
+                .map_err(|error| post_accept(py, error))?;
+            self.timings.image_wait += since(start);
+        }
+        let positions: Vec<i64> = (0..spec.n as i64).map(|j| spec.pos0 + j).collect();
+        let shape = (spec.t, true);
+        let tables = self
+            .tables
+            .get(&shape)
+            .ok_or_else(|| PyValueError::new_err(format!("no tables of shape {shape:?}")))?
+            .clone();
+        let cs: [(usize, usize); 2] = std::array::from_fn(|r| {
+            let ro = self.cs[r].bind(py).readonly();
+            let slice = ro.as_slice().expect("cs is contiguous");
+            (slice.as_ptr() as usize, slice.len())
+        });
+        let host = self.image.host.address + k * self.image.stride;
+        let nbytes = tables.nbytes;
+        let handle = std::thread::spawn(move || {
+            // SAFETY: every address below is pinned for the executor's lifetime (the numpy `cs` tables held
+            // by the executor; the host copy, whose upload is waited for above and whose next use -- the
+            // fill that takes it -- waits for this handle). Only Send addresses crossed; slices are rebuilt.
+            let cs: [&[f32]; 2] = std::array::from_fn(|r| {
+                let (ptr, len) = cs[r];
+                unsafe { std::slice::from_raw_parts(ptr as *const f32, len) }
+            });
+            let host = unsafe { std::slice::from_raw_parts_mut(host as *mut u8, nbytes) };
+            ds41::fill_prep(&tables, host, &positions, [&cs[0], &cs[1]])
+        });
+        self.pf_prep = Some(PrepFill {
+            k,
+            sequence,
+            pos0: spec.pos0,
+            n: spec.n,
+            t: spec.t,
+            handle: Some(handle),
+        });
+        Ok(())
+    }
+
+    /// Take the prepared tables of this step when they are its own (same sequence, pos0, n and bucket):
+    /// joins the worker; the step's `fill` then skips the prepared sections (into the same copy `k`).
+    /// Any other slot is joined and dropped (the chunking changed): the step fills inline.
+    fn take_prep(&mut self, sequence: u64, pos0: i64, n: usize, t: usize) -> PyResult<Option<usize>> {
+        let prep = match self.pf_prep.take() {
+            Some(prep) => prep,
+            None => return Ok(None),
+        };
+        let mine = prep.sequence == sequence && prep.pos0 == pos0 && prep.n == n && prep.t == t;
+        let joined = prep
+            .handle
+            .map(|h| h.join().unwrap_or_else(|_| Err("a prefill prep worker panicked".into())))
+            .unwrap_or(Err("a prefill prep worker was not launched".into()));
+        if !mine {
+            self.image.used[prep.k] = false;
+            return Ok(None);
+        }
+        match joined {
+            Ok(()) => Ok(Some(prep.k)),
+            Err(error) => {
+                self.image.used[prep.k] = false;
+                Err(PyValueError::new_err(error))
+            }
+        }
+    }
+
     /// Fill host copy `k` with a step's tables (`with_tokens`: its tokens too, None: the device's); returns the
     /// fill's counts.
     #[allow(clippy::too_many_arguments)]
@@ -493,11 +918,21 @@ impl Ds41Executor {
         positions: &[i64],
         tokens: Option<&[i64]>,
         floor: Option<i64>,
+        media_row: Option<usize>,
     ) -> PyResult<ds41::Counts> {
-        self.fill_with(py, k, shape, rows, positions, tokens, true, floor)
+        self.fill_with(py, k, shape, rows, positions, tokens, true, floor, false, media_row)
     }
 
-    /// `fill` (`with_tokens`) or the positions' tables only (`prepare`).
+    /// `fill` (`with_tokens`) or the positions' tables only (`prepare`). `prepped`: host copy `k` already
+    /// holds the step's position-only tables (`fill_prep`, taken by `take_prep`), so the fill skips them.
+    ///
+    /// `media_row` is the **plan row** this fill is for, and every caller names it. `fill_tokens` keys
+    /// the Engram mask by the row of the step it is filling; a prefill pass holds exactly one row
+    /// (`Rows` index 0) while `media_spans` is keyed by plan row, so a prefill fill must rebase that
+    /// row's spans onto 0, and a decode or speculative fill must not (there the `Rows` index *is* the
+    /// plan row, and the verify rows of a speculative step are concatenated). It is an argument
+    /// rather than a field because a field can be left set: it was, three times - every prefill row
+    /// used plan row 0's mask, and the speculative path inherited the last prefill row's.
     #[allow(clippy::too_many_arguments)]
     fn fill_with(
         &mut self,
@@ -509,25 +944,62 @@ impl Ds41Executor {
         tokens: Option<&[i64]>,
         with_tokens: bool,
         floor: Option<i64>,
+        prepped: bool,
+        media_row: Option<usize>,
     ) -> PyResult<ds41::Counts> {
+        let start = Instant::now();
+        let rows = rows.view();
+        // Cross-chunk prefetch: when a ready ring matches this prefill step exactly, the fill skips its
+        // own gather (the cloned tables carry no engram_emb) and the ring is copied in afterwards. This
+        // takes &mut self, so it runs before the immutable borrows of the tables and rotation guards.
+        let ring_per = if shape.1 && self.eg_prefetch_on {
+            self.take_ready_prefetch(&rows, positions, tokens, shape)
+        } else {
+            None
+        };
         let tables = self
             .tables
             .get(&shape)
             .ok_or_else(|| PyValueError::new_err(format!("no tables of shape {shape:?}")))?;
-        let start = Instant::now();
         let cs0 = self.cs[0].bind(py).readonly();
         let cs1 = self.cs[1].bind(py).readonly();
         let cs_all = [cs0.as_slice()?, cs1.as_slice()?];
+        let mut skip_tables;
+        let fill_tables: &ds41::Tables = if let Some(_per) = ring_per {
+            skip_tables = tables.clone();
+            skip_tables.engram_emb.clear();
+            &skip_tables
+        } else {
+            tables
+        };
         // SAFETY: host copy k's last upload is done (take_image), and no device copy reads it until this step's.
         let host = unsafe {
             self.image
                 .host
                 .bytes_mut(k * self.image.stride, tables.nbytes)
         };
-        let rows = rows.view();
         let model = &self.model;
-        let counts = py
-            .detach(|| {
+        let host_guards = engram_host_guards(py, &self.engram_host);
+        let host_tables = engram_host_slices(&host_guards)?;
+        // the mask keyed by THIS pass's row: a prefill pass holds one row (index 0), so its plan
+        // row's spans are rebased to 0; decode's `Rows` index already is the plan row
+        let media = ds41::rebase_media(&self.media_spans, media_row);
+        let fill = |host: &mut [u8], tables: &ds41::Tables| {
+            if prepped {
+                ds41::fill_prepped(
+                    model,
+                    tables,
+                    host,
+                    &rows,
+                    positions,
+                    tokens,
+                    with_tokens,
+                    floor,
+                    cs_all,
+                    &host_tables,
+                    &media,
+                )
+            } else {
                 ds41::fill(
                     model,
                     tables,
@@ -538,9 +1010,27 @@ impl Ds41Executor {
                     with_tokens,
                     floor,
                     cs_all,
+                    &host_tables,
+                    &media,
                 )
-            })
+            }
+        };
+        let counts = py
+            .detach(|| fill(host, fill_tables))
             .map_err(PyValueError::new_err)?;
+        if let Some(per) = ring_per {
+            // Copy the prefetched layer regions into the image at their OWN offsets (the ring is
+            // layer-major and contiguous; the image's engram_emb offsets need not be). This runs after
+            // the fill's zeroing, so the copied embeddings survive; no other table touches these ranges.
+            // SAFETY: the ring is the executor's own buffer, its worker joined (take_ready_prefetch),
+            // and it stays allocated and untouched until the next launch.
+            let ring = unsafe {
+                std::slice::from_raw_parts(self.eg_ring.as_ptr() as *const u8, self.eg_ring.len() * 4)
+            };
+            for &(offset, e) in &tables.engram_emb {
+                host[offset..offset + per].copy_from_slice(&ring[e * per..e * per + per]);
+            }
+        }
         self.timings.fill += since(start);
         Ok(counts)
     }
@@ -552,10 +1042,18 @@ impl Ds41Executor {
         r[R_CAND] = u64::from(counts.cand);
         r[R_IXC] = if counts.sparse { counts.ixc as u64 } else { 0 };
         for ratio in 0..2 {
-            r[R_RADIX[ratio]] = u64::from(counts.radix[ratio]);
+            r[R_PFSEL[ratio]] = u64::from(counts.pfsel[ratio]);
             r[R_IX[ratio]] = counts.ix[ratio] as u64;
-            r[R_PF[ratio]] = u64::from(counts.pf[ratio]);
+            r[R_PF[ratio]] = counts.pf[ratio] as u64;
             r[R_DENSE[ratio]] = u64::from(counts.dense[ratio]);
+        }
+        if std::env::var("RESIN_DS41_DEBUG_COUNTS").is_ok() {
+            eprintln!(
+                "[counts] sparse={} cand={} ixc={} ix=[{},{}] pf=[{},{}] radix={:?} dense={:?} | regs SPARSE={} CAND={} IXC={} IX0={} IX1={} PF0={} PF1={}",
+                counts.sparse, counts.cand, counts.ixc, counts.ix[0], counts.ix[1],
+                counts.pf[0], counts.pf[1], counts.pfsel, counts.dense,
+                r[R_SPARSE], r[R_CAND], r[R_IXC], r[R_IX[0]], r[R_IX[1]], r[R_PF[0]], r[R_PF[1]]
+            );
         }
     }
 
@@ -782,7 +1280,7 @@ impl Ds41Executor {
 
     /// `forward`'s checks.
     fn check_plan(&self, plan: &BatchPlan) -> PyResult<()> {
-        if plan.media.iter().any(Option::is_some) {
+        if plan.media.iter().any(Option::is_some) && !self.media_ok {
             return Err(PyNotImplementedError::new_err(
                 "this runner has no vision tower; text prompts only",
             ));
@@ -855,6 +1353,12 @@ impl Ds41Executor {
                 self.dspark_rows
             )));
         }
+        // Both fills below are decode-shaped: the verify rows are concatenated (`column = r *
+        // width`), so a `Rows` index *is* the plan row and the mask must not be rebased - hence
+        // the `None` at the verify fill. (A prefill row's `Some(r)` cannot leak here: the mask row
+        // is an argument to every fill, not a field that the last pass leaves set.) The drafting
+        // fill takes no media at all - `ds41::fill_draft` has no mask - which is recorded, not
+        // fixed: it is the one fill that still does not know about images.
         let (mut drafting, mut verify) = (StepRows::new(), StepRows::new());
         for r in 0..b {
             let blocks = self.blocks(plan, r)?;
@@ -915,7 +1419,7 @@ impl Ds41Executor {
         // the target step's position tables while the device drafts: only its tokens wait for the drafts
         let tv = self.bucket(b * width, false)?;
         let k2 = self.take_image(py)?;
-        let counts = self.fill_with(py, k2, (tv, false), &verify, &positions, None, false, None)?;
+        let counts = self.fill_with(py, k2, (tv, false), &verify, &positions, None, false, None, false, None)?;
         let drafts = {
             let draft = self.draft.as_ref().expect("checked above");
             let glue = self.glue.get();
@@ -947,12 +1451,17 @@ impl Ds41Executor {
             };
             let start = Instant::now();
             let (model, rows) = (&self.model, verify.view());
-            py.detach(|| ds41::fill_tokens(model, tables, host, &rows, b * width, Some(&tokens)))
-                .map_err(|error| post_accept(py, error))?;
+            let host_guards = engram_host_guards(py, &self.engram_host);
+            let host_tables = engram_host_slices(&host_guards)?;
+            py.detach(|| {
+                ds41::fill_tokens(model, tables, host, &rows, b * width, Some(&tokens), &host_tables, &self.media_spans)
+            })
+            .map_err(|error| post_accept(py, error))?;
             self.timings.fill += since(start);
         }
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
+        self.registers[R_MEDIA] = u64::from(self.media_splice);
         let pass = Pass {
             shape: (tv, false),
             sections: self.sections(0, self.n_layers, Some(None)),
@@ -1160,9 +1669,10 @@ impl Ds41Executor {
             );
         }
         let k = self.take_image(py)?;
-        let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None)?;
+        let counts = self.fill(py, k, (t, false), &rows, positions, tokens, None, None)?;
         self.set_counts(&counts);
         self.registers[R_COLUMN] = 0;
+        self.registers[R_MEDIA] = u64::from(self.media_splice);
         let pass = Pass {
             shape: (t, false),
             sections: self.sections(0, self.n_layers, Some(None)),
@@ -1197,6 +1707,17 @@ impl Ds41Executor {
         let pos0 = i64::from(plan.context_lengths[r]);
         let floor = i64::from(plan.prefill_lengths[r]) - self.replay;
         let replay = ds41::replays(self.cut.is_some(), self.replay, floor, request.is_some());
+        // this row's splice, if the runner prepared one for it. Its uploads go into the row's
+        // OWN pass, ahead of the step program in the same `run_sequence` - never a submit of
+        // their own: the runtime's stream is thread-local and the server submits steps from more
+        // than one thread, so a separate submit is unordered against the pass and a row of a
+        // multi-row step read the previous row's features (measured: cross-row colour bleed).
+        let splice = self.media_splices.iter().find(|(row, _)| *row == r)
+            .map(|(_, program)| Arc::clone(program));
+        self.media_splice = splice.is_some();
+        let splices: Vec<(Arc<step::Program>, usize)> = splice
+            .map(|program| vec![(program, 0usize)])
+            .unwrap_or_default();
         let blocks = self.blocks(plan, r)?;
         let mut sampled = None;
         let mut s = 0;
@@ -1218,11 +1739,17 @@ impl Ds41Executor {
                 &before,
             );
             let positions: Vec<i64> = (0..n as i64).map(|j| p + j).collect();
+            // Predict the next chunk's Engram gather so it can overlap this chunk's device submit.
+            let next_spec = self.prefetch_spec(py, plan, r, p + n as i64);
+            // and its position-only tables (RESIN_DS41_PREP=1), into the copy that chunk will take
+            let mut prep_spec = self.prep_spec(&ids, s, n, p)?;
             if replay {
                 let kept = (n as i64).min((p + n as i64 - p.max(floor)).max(0)) as usize;
                 let logits = (last && kept > 0).then(|| kept - 1);
-                let t =
-                    self.replay_chunk(py, chunk, &positions, &rows, &before, kept, floor, logits)?;
+                let t = self.replay_chunk(
+                    py, sequence, r, chunk, &positions, &rows, &before, kept, floor, logits,
+                    next_spec, prep_spec.take(), &splices,
+                )?;
                 self.seen(py, sequence, p, chunk)?;
                 if last {
                     sampled = Some(match t {
@@ -1241,9 +1768,21 @@ impl Ds41Executor {
                 }
             } else {
                 let t = self.bucket(n, true)?;
-                let k = self.take_image(py)?;
-                let counts = self.fill(py, k, (t, true), &rows, &positions, Some(chunk), None)?;
+                let prepared = self.take_prep(sequence, p, n, t)?;
+                let k = self.image_for(py, prepared)?;
+                let counts = self.fill_with(
+                    py, k, (t, true), &rows, &positions, Some(chunk), true, None,
+                    prepared.is_some(), Some(r),
+                )?;
                 self.set_counts(&counts);
+                // Launch the next chunk's gather now so it runs under this chunk's blocking submit.
+                if let Some(spec) = next_spec {
+                    self.launch_prefetch(py, spec)?;
+                }
+                // and the next chunk's position-only tables, into the copy it will take
+                if let Some(spec) = prep_spec.take() {
+                    self.launch_prep(py, self.image.next, &spec, sequence)?;
+                }
                 // the chunk's scored positions (`_Scorer.columns`): their columns need every column's logits
                 let which: Vec<usize> = request.map_or(Vec::new(), |req| {
                     (0..req.positions.len())
@@ -1258,11 +1797,13 @@ impl Ds41Executor {
                 };
                 let column = last && !all && self.one_column;
                 self.registers[R_COLUMN] = if column { (n - 1) as u64 } else { 0 };
+                self.registers[R_MEDIA] = u64::from(self.media_splice);
+                let sections = self.sections(0, self.n_layers, logits);
                 let pass = Pass {
                     shape: (t, true),
-                    sections: self.sections(0, self.n_layers, logits),
+                    sections,
                 };
-                self.pass(py, k, &pass, 0, &[], &[], "prefill")?;
+                self.pass(py, k, &pass, 0, &splices, &[], "prefill")?;
                 self.seen(py, sequence, p, chunk)?;
                 if let (Some(req), Some(out)) = (request, scored.as_deref_mut())
                     && all
@@ -1270,7 +1811,8 @@ impl Ds41Executor {
                     self.score_chunk(py, (t, true), req, &which, s, out)?;
                 }
                 if last {
-                    sampled = Some(self.sample_now(py, (t, true), params, Some(n - 1), column)?);
+                    let out = self.sample_now(py, (t, true), params, Some(n - 1), column)?;
+                    sampled = Some(out);
                 }
             }
             s += n;
@@ -1286,6 +1828,8 @@ impl Ds41Executor {
     fn replay_chunk(
         &mut self,
         py: Python<'_>,
+        sequence: u64,
+        plan_row: usize,
         tokens: &[i64],
         positions: &[i64],
         rows: &StepRows,
@@ -1293,23 +1837,40 @@ impl Ds41Executor {
         kept: usize,
         floor: i64,
         logits: Option<usize>,
+        next_spec: Option<PrefetchSpec>,
+        mut prep_spec: Option<PrefetchSpec>,
+        splices: &[(Arc<step::Program>, usize)],
     ) -> PyResult<Option<usize>> {
         let cut = self
             .cut
             .ok_or_else(|| PyValueError::new_err("bounded replay is off"))?;
         let n = positions.len();
         let t = self.bucket(n, true)?;
-        let k = self.take_image(py)?;
-        let counts = self.fill(py, k, (t, true), rows, positions, Some(tokens), None)?;
+        let prepared = self.take_prep(sequence, positions[0], n, t)?;
+        let k = self.image_for(py, prepared)?;
+        let counts = self.fill_with(
+            py, k, (t, true), rows, positions, Some(tokens), true, None, prepared.is_some(),
+            Some(plan_row),
+        )?;
         self.set_counts(&counts);
+        // The full-chunk fill consumed this chunk's prefetch; launch the next chunk's gather to overlap
+        // the replay passes' blocking submits (the small kept-span fill below gathers normally).
+        if let Some(spec) = next_spec {
+            self.launch_prefetch(py, spec)?;
+        }
+        // and the next chunk's position-only tables, into the copy it will take
+        if let Some(spec) = prep_spec.take() {
+            self.launch_prep(py, self.image.next, &spec, sequence)?;
+        }
         self.registers[R_COLUMN] = 0;
+        self.registers[R_MEDIA] = u64::from(self.media_splice);
         let mut sections = self.sections(0, cut, None);
         sections.push(self.n_layers + 4); // the owner store
         let pass = Pass {
             shape: (t, true),
             sections,
         };
-        self.pass(py, k, &pass, 0, &[], &[], "replay")?;
+        self.pass(py, k, &pass, 0, splices, &[], "replay")?;
         if kept == 0 {
             return Ok(None);
         }
@@ -1340,6 +1901,7 @@ impl Ds41Executor {
             &positions[skip..],
             Some(&tokens[skip..]),
             Some(floor),
+            Some(plan_row),
         )?;
         self.set_counts(&counts);
         self.registers[R_SKIP] = skip as u64;
@@ -1351,6 +1913,7 @@ impl Ds41Executor {
             })?;
             (Arc::clone(&shaped.io), section)
         };
+        self.registers[R_MEDIA] = u64::from(self.media_splice);
         self.registers[R_COLUMN] = match logits {
             Some(c) if self.one_column => c as u64,
             _ => 0,
@@ -1361,6 +1924,22 @@ impl Ds41Executor {
         };
         self.pass(py, k2, &pass, 0, &[compact], &[], "replay kept")?;
         Ok(Some(tk))
+    }
+}
+
+impl Drop for Ds41Executor {
+    fn drop(&mut self) {
+        // Join any in-flight prefetch worker before the ring buffer and mmap views it reads are freed.
+        if let Some(slot) = self.eg_prefetch.take()
+            && let Some(handle) = slot.handle
+        {
+            let _ = handle.join();
+        }
+        if let Some(prep) = self.pf_prep.take()
+            && let Some(handle) = prep.handle
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1391,7 +1970,7 @@ impl Ds41Executor {
     /// table, offset of its `last`); `geometry`: (slab rows, WINDOW block rows, HISTORY block rows, WINDOW blocks
     /// per slab); `model`: a dict of the model's numbers.
     #[new]
-    #[pyo3(signature = (*, glue, fill, context, layout, shapes, image, staging, sample, geometry, model, draft=None, scoring=None))]
+    #[pyo3(signature = (*, glue, fill, context, layout, shapes, image, staging, sample, geometry, model, draft=None, scoring=None, media=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -1407,6 +1986,7 @@ impl Ds41Executor {
         model: Bound<'_, PyDict>,
         draft: Option<Bound<'_, PyDict>>,
         scoring: Option<Bound<'_, PyDict>>,
+        media: bool,
     ) -> PyResult<Self> {
         let scoring = match scoring {
             Some(d) => {
@@ -1459,7 +2039,7 @@ impl Ds41Executor {
             }
             None => None,
         };
-        let (fill_model, fill_tables, cs) = fill.parts(py);
+        let (fill_model, fill_tables, cs, engram_host) = fill.parts(py);
         let mut built = HashMap::new();
         for (key, d) in &shapes {
             let program = |name: &str| -> PyResult<Arc<step::Program>> {
@@ -1534,12 +2114,30 @@ impl Ds41Executor {
         let (slab_rows, window_block_rows, history_block_rows, window_per_slab) = geometry;
         let (draft_tokens, dspark_rows) =
             (item(&model, "draft_tokens")?, item(&model, "dspark_rows")?);
+        let engram_host_mode = item::<bool>(&model, "engram_host").unwrap_or(false);
+        if engram_host_mode != !engram_host.is_empty() {
+            return Err(PyValueError::new_err(
+                "the engram_host flag and the host Engram tables must agree",
+            ));
+        }
         Ok(Self {
             glue,
             model: fill_model,
             tables: fill_tables,
             cs,
+            engram_host,
+            engram_host_mode,
+            eg_prefetch: None,
+            eg_ring: Vec::new(),
+            eg_prefetch_on: engram_host_mode
+                && std::env::var("RESIN_DS41_PREFETCH").map(|v| v != "0").unwrap_or(true),
+            pf_prep: None,
+            pf_prep_on: std::env::var("RESIN_DS41_PREP").map(|v| v == "1").unwrap_or(false),
             context,
+            media_spans: Vec::new(),
+            media_splice: false,
+            media_splices: Vec::new(),
+            media_ok: media,
             shapes: built,
             layout,
             geometry: Geometry {
@@ -1594,6 +2192,75 @@ impl Ds41Executor {
             scoring,
             card_gate: None,
         })
+    }
+
+    /// The Engram mask: ``spans`` is ``[(row, first, count)]``, the plan's row and the span's
+    /// absolute prompt positions, one per image of **every** row's prompt - not only the images
+    /// this chunk splices, because a later chunk's look-back reaches the earlier ones through the
+    /// cache. The same list must be handed to every step of the prompt. This does **not** select
+    /// the splicing embed graph; `set_splice` does.
+    fn set_media(&mut self, spans: Vec<(usize, usize, usize)>) {
+        self.media_spans = spans
+            .into_iter()
+            .filter(|(_, _, count)| *count > 0)
+            .map(|(row, first, count)| (row, first as i64, (first + count) as i64))
+            .collect();
+    }
+
+    /// No splice for any row of this step: a step that holds no part of an image (or a decode
+    /// step) takes the plain embed graph, which is a copy. The mask may still be on - it is a
+    /// separate thing - and without this the row would splice the previous row's features into
+    /// its own columns.
+    fn clear_splices(&mut self) {
+        self.media_splices.clear();
+        self.media_splice = false;
+    }
+
+    /// This step's splices by plan row. ``tables`` maps a plan row to ``(img_span, pinned host
+    /// address, bytes)`` of its span table - the flat ``(3 * (MAX_SPANS + 1),)`` i32 array
+    /// `rg_splice_f32` reads, in the **row's own** columns (a prefill row runs as its own pass
+    /// at step column 0) with `off` into the packed feature block - and ``features`` maps it to
+    /// ``(img, pinned host address, bytes)`` of its features, in the same order. For each row a
+    /// two-op program uploads both from pinned memory; `prefill_row` runs it **inside the row's
+    /// own pass**, ahead of the step program in the same `run_sequence`.
+    fn set_media_splices(
+        &mut self,
+        tables: HashMap<usize, (u64, u64, u64)>,
+        features: HashMap<usize, (u64, u64, u64)>,
+    ) -> PyResult<()> {
+        // One program per splicing row: its span table and its features, each uploaded from
+        // PINNED host memory the runner keeps alive for the step (so the async copies have a
+        // stable source), into `img_span` / `img`. `prefill_row` runs it inside the row's pass -
+        // never as a submit of its own, because the runtime's stream is thread-local and the
+        // server submits from more than one thread, so a separate submit is unordered against
+        // the pass (measured: a row of a 4-row step read the previous row's features).
+        let mut splices = Vec::with_capacity(tables.len());
+        for (row, (span_dst, span_host, span_bytes)) in tables {
+            let mut builder = step::Builder::new(REGISTERS);
+            builder.section("splice").map_err(PyValueError::new_err)?;
+            if let Some(&(dst, host, bytes)) = features.get(&row) {
+                builder.push(step::Op::Upload {
+                    dst: dst.into(),
+                    host: host.into(),
+                    bytes: bytes.into(),
+                }).map_err(PyValueError::new_err)?;
+            }
+            builder.push(step::Op::Upload {
+                dst: span_dst.into(),
+                host: span_host.into(),
+                bytes: span_bytes.into(),
+            }).map_err(PyValueError::new_err)?;
+            let program = builder.finish().map_err(PyValueError::new_err)?;
+            splices.push((row, Arc::new(program)));
+        }
+        splices.sort_by_key(|(row, _)| *row);
+        self.media_splices = splices;
+        Ok(())
+    }
+
+    fn clear_media(&mut self) {
+        self.media_spans.clear();
+        self.clear_splices();
     }
 
     /// Runs of the native step programs so far.
@@ -2154,9 +2821,42 @@ impl Ds41Executor {
         let mut this = slf.borrow_mut();
         let checked = this.check_cache(p);
         this.gated(py, checked)?;
-        // the tokens before each row's position are known once every step but the one feeding this is recorded
-        this.harvest(py, usize::from(native_feedback.is_some()))?;
+        // the tokens before each row's position are known once every step but the one feeding this is recorded.
+        // host-Engram: the gather needs the newest token on the host, so a continuation harvests its feeding
+        // step's REAL sample first (host decode is serial by design). The plan's one-position-stale bound token
+        // must NEVER reach the host hash or the Engram context — it would poison every later Row.before.
+        let host_continuation = this.engram_host_mode && native_feedback.is_some();
+        let feeding = if host_continuation {
+            this.inflight.last().map(|c| {
+                let b = c.bind(py).borrow();
+                (b.stage, b.sequences.len())
+            })
+        } else {
+            None
+        };
+        this.harvest(
+            py,
+            if host_continuation {
+                0
+            } else {
+                usize::from(native_feedback.is_some())
+            },
+        )?;
         let (positions, tokens) = match &native_feedback {
+            Some(positions) if host_continuation => {
+                let (stage, rows) = feeding.ok_or_else(|| {
+                    PyValueError::new_err("a host-Engram continuation needs a feeding step's sample")
+                })?;
+                // the feeding step's actual samples (its staging event was waited by harvest), not the
+                // plan's stale bound token
+                let sampled: Vec<i64> = this
+                    .staged(stage, rows)
+                    .tokens
+                    .iter()
+                    .map(|&t| i64::from(t))
+                    .collect();
+                (positions.clone(), Some(sampled))
+            }
             Some(positions) => (positions.clone(), None),
             None => (
                 p.context_lengths
