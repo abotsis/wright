@@ -451,6 +451,11 @@ async fn output_token_limits_preserve_omission_and_explicit_values() {
             };
             let normalized: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
             assert_eq!(normalized["max_output_tokens"], expected, "{path}: {body}");
+            assert_eq!(
+                normalized["clamp_output_to_context"],
+                json!(path == "/v1/chat/completions"),
+                "{path}: {body}"
+            );
         }
     }
 }

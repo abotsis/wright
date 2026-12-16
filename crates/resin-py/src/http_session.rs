@@ -951,6 +951,22 @@ fn render(
     }
 }
 
+fn chat_output_limit(
+    requested: Option<u32>,
+    input_tokens: usize,
+    context_length: u32,
+) -> Option<u32> {
+    let remaining = u32::try_from(input_tokens)
+        .ok()
+        .and_then(|input| context_length.checked_sub(input));
+    match (requested, remaining) {
+        // The final generated token is never fed back as a model input.
+        (Some(requested), Some(remaining)) => Some(requested.min(remaining.saturating_add(1))),
+        // Preserve the default and let the Engine reject any oversized prompt.
+        _ => requested,
+    }
+}
+
 /// Submit a rendered job to the Engine and track it (on the Engine's thread).
 fn submit(
     engine: &Py<Engine>,
@@ -975,7 +991,21 @@ fn submit(
             } = prepared;
             let prompt_ids = token_ids.clone();
             let input_tokens = token_ids.len();
-            let lease = engine.bind(py).borrow_mut().submit(
+            let requested = sampling_params.borrow(py).max_output_tokens;
+            let mut engine = engine.bind(py).borrow_mut();
+            let effective = if job.request.clamp_output_to_context {
+                chat_output_limit(requested, input_tokens, engine.context_length())
+            } else {
+                requested
+            };
+            let sampling_params = if effective == requested {
+                sampling_params
+            } else {
+                let mut capped = sampling_params.borrow(py).clone();
+                capped.max_output_tokens = effective;
+                Py::new(py, capped)?
+            };
+            let lease = engine.submit(
                 py,
                 Some(token_ids),
                 0,
@@ -1321,5 +1351,30 @@ fn push_event(events: &mut Vec<GenerationEvent>, event: GenerationEvent) {
             },
         ) if *index == next_index => delta.push_str(&next),
         (_, event) => events.push(event),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chat_output_limit;
+
+    #[test]
+    fn chat_output_limit_preserves_native_context_boundaries() {
+        let context_length = 262_144;
+        for (input_tokens, requested, expected) in [
+            (136_016, Some(128_000), Some(126_129)),
+            (188_748, Some(103_897), Some(73_397)),
+            (136_016, Some(1_024), Some(1_024)),
+            (136_016, None, None),
+            (136_016, Some(0), Some(0)),
+            (262_143, Some(3), Some(2)),
+            (262_144, Some(2), Some(1)),
+            (262_145, Some(3), Some(3)),
+        ] {
+            assert_eq!(
+                chat_output_limit(requested, input_tokens, context_length),
+                expected
+            );
+        }
     }
 }

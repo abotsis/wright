@@ -12,6 +12,10 @@ pub struct ConversationRequest {
     pub tools: Vec<Value>,
     /// Omission lets the engine use the context budget left by the rendered prompt.
     pub max_output_tokens: Option<usize>,
+    /// OpenAI Chat treats the output limit as an upper bound that may be lowered
+    /// to fit the engine context after rendering.
+    #[serde(default)]
+    pub clamp_output_to_context: bool,
     pub temperature: f64,
     pub top_p: f64,
     pub top_k: Option<u32>,
