@@ -1048,7 +1048,7 @@ def index_select_graph(
     ``cand_slots``; with "user", the top-512 of the entries in those blocks, and with ``sparse`` from the compact
     scores of those entries (``ix_score`` (scores, T), their positions ``ix_cpos``, ``ix_visc`` (T) entries a
     column has). With ``radix``, the 512th key comes from 8 radix passes over all cores (ix_rcnt, ix_rsel)
-    instead of ix_thr's bisection on one core per column. With ``prefilter`` (a prefill step whose every column sees
+    instead of ix_thr on one core per column. With ``prefilter`` (a prefill step whose every column sees
     more than 8 ``prefilter`` entries), the top-512 come from the entries of the column's ``prefilter`` blocks of 8
     with the largest maxima (every entry of the top 512 is in one of them): ix_bmax over the scores (over ``ix_visb``
     (T) padded block counts), those blocks listed (ix_list), their scores packed (ix_bgather) with their positions,
