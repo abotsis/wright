@@ -1432,19 +1432,20 @@ def test_ds_gather_list_equals_mla_gather_list(device, recipes):
 
 def test_radix_threshold_equals_bisection(device, recipes):
     """Eight ix_rcnt / ix_rsel passes give ix_thr's threshold, with ties, zeros of both signs, a column that sees
-    at most KS keys and members of uneven sizes."""
+    at most KS keys, members of uneven sizes, and a column past ix_thr's VLM with more than KS +inf scores."""
     from resin_models_gaudi.synapse.graph import Graph
     from resin_models_gaudi.synapse.runtime import F32, I32
 
     rng = np.random.default_rng(7)
     K, top, M = 32768, 512, 5
-    vis = np.array([30001, 512, 20000, 4097], np.int32)
+    vis = np.array([30001, 512, 20000, 4097, 25024], np.int32)
     T = len(vis)
     score = rng.standard_normal((T, K)).astype(np.float32)
     score[0, :3000] = np.round(score[0, :3000], 1)  # many exact ties
     score[2, ::7] = 0.0
     score[2, 1::7] = -0.0
     score[3] = np.abs(score[3]) * 1e-30
+    score[4, :600] = np.inf
     g = Graph(device, "t_ds41_radix")
     sc, V = g.input("score", (K, T), F32), g.input("vis", (T,), I32)
     g.node("rg_ix_thr_f32", [sc, V], [g.input("thr", (64, T), I32)], struct.pack("i", top))
