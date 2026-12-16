@@ -238,9 +238,14 @@ impl DeepSeekV41Grammar {
                     if !found {
                         break;
                     }
+                    // The stream index resets in each response; clients can persist the ID across turns.
+                    let mut id = [0; 16];
+                    getrandom::fill(&mut id).map_err(|error| {
+                        Error::new(format!("could not generate tool call ID: {error}"))
+                    })?;
                     events.push(Event::ToolCallStart {
                         index: self.tool_index,
-                        id: format!("call_{}", self.tool_index),
+                        id: format!("call_{:032x}", u128::from_be_bytes(id)),
                         name: std::mem::take(&mut self.name),
                     });
                     self.argument("{".into(), events);

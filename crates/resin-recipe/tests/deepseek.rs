@@ -67,9 +67,8 @@ fn semantic(events: &[Event]) -> (String, String, Vec<(String, Value)>) {
         match event {
             Event::TextDelta { delta } => content.push_str(delta),
             Event::ReasoningDelta { delta } => reasoning.push_str(delta),
-            Event::ToolCallStart { index, id, name } => {
+            Event::ToolCallStart { index, name, .. } => {
                 assert_eq!(*index, tools.len());
-                assert_eq!(*id, format!("call_{index}"));
                 tools.push((name.clone(), String::new()));
             }
             Event::ToolCallArgumentsDelta { index, delta } => tools[*index].1.push_str(delta),
@@ -118,6 +117,61 @@ fn streaming_reasoning_and_dsml_are_chunk_invariant() {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[test]
+fn tool_ids_are_unique_across_responses_and_round_trip_with_tool_results() {
+    let response = ids(
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"weather\">\n\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"clock\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+    );
+    let tool_ids = || {
+        parser(false)
+            .semantic_feed(&response)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::ToolCallStart { index, id, .. } => Some((index, id)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = tool_ids();
+    let second = tool_ids();
+    for calls in [&first, &second] {
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].0, calls[1].0), (0, 1));
+    }
+    let unique: std::collections::HashSet<_> =
+        first.iter().chain(&second).map(|(_, id)| id).collect();
+    assert_eq!(unique.len(), 4);
+    for id in unique {
+        let hex = id.strip_prefix("call_").unwrap();
+        assert_eq!(hex.len(), 32);
+        assert!(
+            hex.bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        );
+    }
+
+    // Tool results may finish in reverse order. Old histories also use call_0.
+    let recipe = DeepSeekV41Recipe::default();
+    for (weather, clock) in [(&*first[0].1, &*first[1].1), ("call_0", "call_1")] {
+        let prompt = recipe
+            .render(&json!({"messages": [
+                {"role": "user", "content": "Check the weather and time."},
+                {"role": "assistant", "tool_calls": [
+                    {"id": weather, "function": {"name": "weather", "arguments": {}}},
+                    {"id": clock, "function": {"name": "clock", "arguments": {}}},
+                ]},
+                {"role": "tool", "tool_call_id": clock, "content": "CLOCK_RESULT"},
+                {"role": "tool", "tool_call_id": weather, "content": "WEATHER_RESULT"},
+            ]}))
+            .unwrap()
+            .rendered_text();
+        assert!(prompt.contains("<tool_result>WEATHER_RESULT</tool_result>"));
+        assert!(prompt.contains("<tool_result>CLOCK_RESULT</tool_result>"));
+        assert!(prompt.find("WEATHER_RESULT").unwrap() < prompt.find("CLOCK_RESULT").unwrap());
     }
 }
 
