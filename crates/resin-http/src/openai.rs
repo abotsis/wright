@@ -21,7 +21,8 @@ use tokio::sync::mpsc;
 use crate::{
     AppState, ModelMetadata, Models,
     protocol::{
-        ConversationRequest, GenerationEvent, RequestFailure, ResponseAccumulator, json_error,
+        ConversationRequest, GenerationEvent, ReasoningEffort, RequestFailure, ResponseAccumulator,
+        json_error,
     },
     request_log::RequestReceipt,
     ui::index_html,
@@ -69,7 +70,7 @@ pub(crate) struct ChatRequest {
     prompt_logprobs: bool,
     routed_dp_rank: Option<Value>,
     stop: Option<OneOrManyStrings>,
-    reasoning_effort: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
@@ -232,6 +233,9 @@ pub async fn tokenize(
             GenerationEvent::Error { message } => {
                 break failure_response(RequestFailure::Server(message));
             }
+            GenerationEvent::ClientTooSlow { message } => {
+                break failure_response(RequestFailure::ClientTooSlow(message));
+            }
             _ => {}
         }
     };
@@ -257,6 +261,7 @@ fn chat_request(
     if body.n.unwrap_or(1) != 1 {
         return Err(invalid_request("Resin currently supports only n=1"));
     }
+    refuse_unsupported_prompt_logprobs(state, body.prompt_logprobs)?;
     let max_output_tokens = body.max_completion_tokens.or(body.max_tokens);
     if max_output_tokens == Some(0) && !body.prompt_logprobs {
         return Err(invalid_request(
@@ -409,6 +414,11 @@ fn chat_stream(
                     yield Ok(Event::default().data(json_error(message, "server_error").to_string()));
                     break;
                 }
+                GenerationEvent::ClientTooSlow { message } => {
+                    terminated = true;
+                    yield Ok(Event::default().data(json_error(message, "client_too_slow").to_string()));
+                    break;
+                }
             };
             yield Ok(Event::default().data(value.to_string()));
         }
@@ -496,18 +506,25 @@ fn responses_request(
     if messages.is_empty() {
         return Err(invalid_request("input must not be empty"));
     }
+    refuse_unsupported_prompt_logprobs(state, body.prompt_logprobs)?;
     let max_output_tokens = body.max_output_tokens;
     if max_output_tokens == Some(0) && !body.prompt_logprobs {
         return Err(invalid_request(
             "max_output_tokens must be positive unless prompt_logprobs is enabled",
         ));
     }
+    // `effort` is a named level or a model-specific integer budget, so both shapes are carried.
+    // Dropping an unrecognised shape would run a different budget than the one asked for.
     let reasoning_effort = body
         .reasoning
         .as_ref()
         .and_then(|reasoning| reasoning.get("effort"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+        .filter(|effort| !effort.is_null())
+        .map(|effort| {
+            serde_json::from_value(effort.clone())
+                .map_err(|_| invalid_request("reasoning.effort must be a name or a number"))
+        })
+        .transpose()?;
     if let Some(reasoning) = body.reasoning.take() {
         body.extra.insert("reasoning".to_owned(), reasoning);
     }
@@ -719,6 +736,11 @@ fn responses_stream(
                     yield Ok(Event::default().data(event_json("error", sequence, json_error(message, "server_error")).to_string()));
                     break;
                 }
+                GenerationEvent::ClientTooSlow { message } => {
+                    terminated = true;
+                    yield Ok(Event::default().data(event_json("error", sequence, json_error(message, "client_too_slow")).to_string()));
+                    break;
+                }
             }
         }
         if !terminated {
@@ -787,6 +809,13 @@ fn failure_response(failure: RequestFailure) -> Response {
     match failure {
         RequestFailure::Rejected(message) => *invalid_request(message),
         RequestFailure::Server(message) => internal_error(message),
+        // Not the server's failure: 503 says "try again", which is what a client that stopped
+        // reading should do.
+        RequestFailure::ClientTooSlow(message) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json_error(message, "client_too_slow")),
+        )
+            .into_response(),
     }
 }
 
@@ -870,6 +899,22 @@ fn raw_scores(request: &ConversationRequest, response: &ResponseAccumulator) -> 
         scores["prompt_logprobs"] = json!(response.prompt_logprobs);
     }
     scores
+}
+
+/// A `prompt_logprobs` request for a model whose prefill cannot score the prompt: refused here,
+/// before the engine, with the reason. Reaching the engine instead ran the step and then found no
+/// scores, which the engine treats as a broken contract (`runner did not return requested prompt
+/// logprobs`) and quarantines itself over -- one request took the whole server down.
+fn refuse_unsupported_prompt_logprobs(state: &AppState, requested: bool) -> RequestResult<()> {
+    if requested && state.metadata.supports_prompt_logprobs == Some(false) {
+        return Err(invalid_request(format!(
+            "{} does not support prompt_logprobs on this serving configuration: its prefill \
+             computes logits for the sampled column only, so the prompt cannot be scored. Omit \
+             prompt_logprobs, or serve it with the ordinary full-layer prefill",
+            state.model
+        )));
+    }
+    Ok(())
 }
 
 fn validate_stops(stops: Option<&OneOrManyStrings>) -> RequestResult<()> {

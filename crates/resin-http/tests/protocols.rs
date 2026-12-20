@@ -314,6 +314,215 @@ async fn anthropic_preserves_text_and_ignores_attached_and_raw_scores() {
     assert_eq!(full["content"], json!([{"type": "text", "text": "α!β"}]));
 }
 
+/// The shape measured on the box: a turn whose first and only sampled token is EOS --
+/// `content: ""`, one output token, `finish_reason: "stop"` -- used to come back with
+/// `logprobs.content: []`, so no client could read whether the model confidently ended or a
+/// near-tie flipped to EOS. The engine now carries that token's score on an empty text delta;
+/// every adapter must surface it as the turn's one content logprob, with its top-k.
+fn first_token_eos_router() -> axum::Router {
+    let eos = GeneratedTokenLogprob {
+        token: TokenLogprob {
+            token_id: 2,
+            token: "<|EOT|>".to_owned(),
+            bytes: Some(b"<|EOT|>".to_vec()),
+            logprob: -0.01,
+        },
+        token_index: 0,
+        channel: Some("content".to_owned()),
+        top_logprobs: vec![
+            TokenLogprob {
+                token_id: 2,
+                token: "<|EOT|>".to_owned(),
+                bytes: Some(b"<|EOT|>".to_vec()),
+                logprob: -0.01,
+            },
+            TokenLogprob {
+                token_id: 99,
+                token: "Hello".to_owned(),
+                bytes: Some(b"Hello".to_vec()),
+                logprob: -4.6,
+            },
+        ],
+    };
+    let events = vec![
+        GenerationEvent::Started { input_tokens: 3 },
+        GenerationEvent::Logprobs(vec![eos.clone()]),
+        GenerationEvent::TextDelta {
+            delta: String::new(),
+            logprobs: vec![eos],
+        },
+        GenerationEvent::Finished {
+            reason: FinishReason::Stop,
+            input_tokens: 3,
+            cached_tokens: 0,
+            output_tokens: 1,
+            elapsed_ms: 20.0,
+            generation_elapsed_ms: 10.0,
+            time_to_first_token_ms: 10.0,
+        },
+    ];
+    let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(32);
+    tokio::spawn(async move {
+        while let Some(job) = receiver.recv().await {
+            for event in &events {
+                let _ = job.events.send(event.clone()).await;
+            }
+        }
+    });
+    router("test-model", jobs, RouteConfig::default(), None)
+}
+
+#[tokio::test]
+async fn a_first_token_eos_turn_carries_its_logprob_on_every_protocol() {
+    // ---- chat, non-stream: content "", finish_reason "stop", one content logprob with its top-k
+    let (_, chat) = json_response(
+        first_token_eos_router(),
+        scored_request("/v1/chat/completions", false),
+    )
+    .await;
+    assert_eq!(chat["choices"][0]["message"]["content"], "");
+    assert_eq!(chat["choices"][0]["finish_reason"], "stop");
+    let content = chat["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .expect("logprobs.content must be present for a first-token EOS turn");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["token"], "<|EOT|>");
+    assert_eq!(content[0]["token_id"], 2);
+    assert_eq!(content[0]["token_index"], 0);
+    assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
+    assert_eq!(content[0]["top_logprobs"][0]["token"], "<|EOT|>");
+
+    // ---- responses, non-stream: the empty message item the API emits for an empty turn
+    // carries the logprob; no text, status completed
+    let (_, responses) = json_response(
+        first_token_eos_router(),
+        scored_request("/v1/responses", false),
+    )
+    .await;
+    let output = responses["output"].as_array().unwrap();
+    assert_eq!(output.len(), 1);
+    assert_eq!(output[0]["type"], "message");
+    assert_eq!(output[0]["content"][0]["text"], "");
+    assert_eq!(responses["status"], "completed");
+    let content = output[0]["content"][0]["logprobs"]
+        .as_array()
+        .expect("the responses API must carry the EOS logprob");
+    assert_eq!(content.len(), 1);
+    assert_eq!(content[0]["token"], "<|EOT|>");
+    assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
+
+    // ---- chat, stream: exactly ONE chunk carries logprobs; its delta.content is "" (the turn
+    // has no text), the finish chunk carries "stop" and no logprobs. No other chunk has any.
+    let chunks = stream_events(
+        first_token_eos_router(),
+        scored_request("/v1/chat/completions", true),
+    )
+    .await;
+    let scored: Vec<_> = chunks
+        .iter()
+        .filter(|chunk| chunk["choices"][0]["logprobs"].is_object())
+        .collect();
+    assert_eq!(scored.len(), 1, "{chunks:?}");
+    assert_eq!(scored[0]["choices"][0]["delta"]["content"], "");
+    assert!(
+        scored[0]["choices"][0]["finish_reason"].is_null(),
+        "the scored chunk is not the finish chunk"
+    );
+    let scored = &scored[0]["choices"][0]["logprobs"]["content"];
+    assert_eq!(scored.as_array().unwrap().len(), 1);
+    assert_eq!(scored[0]["token"], "<|EOT|>");
+    assert_eq!(scored[0]["token_index"], 0);
+    assert_eq!(scored[0]["top_logprobs"].as_array().unwrap().len(), 2);
+    let text: String = chunks
+        .iter()
+        .map(|chunk| {
+            chunk["choices"][0]["delta"]["content"]
+                .as_str()
+                .unwrap_or("")
+        })
+        .collect();
+    assert_eq!(text, "", "an empty turn streams no text");
+    let finishes: Vec<_> = chunks
+        .iter()
+        .filter(|chunk| chunk["choices"][0]["finish_reason"] == "stop")
+        .collect();
+    assert_eq!(finishes.len(), 1);
+    assert!(finishes[0]["choices"][0]["logprobs"].is_null());
+
+    // ---- responses, stream: the empty message item opens (the item the completed response
+    // contains anyway), then ONE output_text.delta with delta "" and the logprob, and the
+    // completed response's item carries it. The raw score is on its own resin event too.
+    let events = stream_events(
+        first_token_eos_router(),
+        scored_request("/v1/responses", true),
+    )
+    .await;
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    for wanted in [
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.delta",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.completed",
+    ] {
+        assert_eq!(
+            types.iter().filter(|&&t| t == wanted).count(),
+            1,
+            "{wanted}: {types:?}"
+        );
+    }
+    let item = &events[types
+        .iter()
+        .position(|&t| t == "response.output_item.added")
+        .unwrap()];
+    assert_eq!(item["item"]["type"], "message");
+    assert_eq!(item["item"]["content"], json!([]));
+    let delta = &events[types
+        .iter()
+        .position(|&t| t == "response.output_text.delta")
+        .unwrap()];
+    assert_eq!(delta["delta"], "");
+    assert_eq!(delta["logprobs"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["logprobs"][0]["token"], "<|EOT|>");
+    assert_eq!(
+        delta["logprobs"][0]["top_logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let done = &events[types
+        .iter()
+        .position(|&t| t == "response.completed")
+        .unwrap()];
+    assert_eq!(done["response"]["status"], "completed");
+    assert_eq!(done["response"]["output"].as_array().unwrap().len(), 1);
+    assert_eq!(done["response"]["output"][0]["content"][0]["text"], "");
+    assert_eq!(
+        done["response"]["output"][0]["content"][0]["logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        done["response"]["output"][0]["content"][0]["logprobs"][0]["token"],
+        "<|EOT|>"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "resin.generation_logprobs.delta")
+            .count(),
+        1
+    );
+}
+
 #[test]
 fn coordinator_score_transport_preserves_valid_negative_infinity() {
     let event = GenerationEvent::Logprobs(vec![resin_http::GeneratedTokenLogprob {
@@ -452,6 +661,111 @@ async fn output_token_limits_preserve_omission_and_explicit_values() {
             let normalized: Value = serde_json::from_str(content.as_str().unwrap()).unwrap();
             assert_eq!(normalized["max_output_tokens"], expected, "{path}: {body}");
         }
+    }
+}
+
+/// A model whose `supports_prompt_logprobs` is `Some(false)`: a request that asks for prompt
+/// logprobs is refused with 400 BEFORE anything reaches the engine, and the server keeps serving.
+fn no_prompt_logprobs_router() -> (axum::Router, mpsc::Receiver<GenerationJob>) {
+    let (jobs, receiver) = mpsc::channel::<GenerationJob>(32);
+    let model = ServedModel::new(
+        "test-model",
+        ModelMetadata {
+            supports_prompt_logprobs: Some(false),
+            ..ModelMetadata::default()
+        },
+    );
+    (
+        router(model, jobs, RouteConfig::default(), None),
+        receiver,
+    )
+}
+
+#[tokio::test]
+async fn prompt_logprobs_are_refused_up_front_when_the_model_does_not_support_them() {
+    for (path, input) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        ("/v1/responses", json!({"input": "hi"})),
+    ] {
+        for (stream, extra) in [
+            (false, json!({})),
+            (true, json!({})),
+            // the `max_output_tokens: 0` + `prompt_logprobs` combination is otherwise legal, and
+            // must not slip past on its way to the engine
+            (false, json!({"max_completion_tokens": 0, "max_tokens": 0, "max_output_tokens": 0})),
+        ] {
+            let (app, mut receiver) = no_prompt_logprobs_router();
+            let mut body = input.clone();
+            body["model"] = json!("test-model");
+            body["prompt_logprobs"] = json!(true);
+            body["stream"] = json!(stream);
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (status, response) = json_response(
+                app,
+                Request::post(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body} -> {response}");
+            assert_eq!(response["error"]["type"], "invalid_request_error");
+            // the message is the model's, the limitation's and the way out -- spelled whole, so a
+            // glued or truncated string cannot pass as "mentions prompt_logprobs"
+            assert_eq!(
+                response["error"]["message"],
+                concat!(
+                    "test-model does not support prompt_logprobs on this serving configuration: ",
+                    "its prefill computes logits for the sampled column only, so the prompt ",
+                    "cannot be scored. Omit prompt_logprobs, or serve it with the ordinary ",
+                    "full-layer prefill"
+                )
+            );
+            // nothing was queued: the refusal happened before the engine
+            assert!(receiver.try_recv().is_err(), "{path}: the request reached the engine");
+        }
+    }
+    // and with the capability undeclared (`None`) or `Some(true)`, the request is admitted as before
+    for declared in [None, Some(true)] {
+        let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(32);
+        tokio::spawn(async move {
+            while let Some(job) = receiver.recv().await {
+                let _ = job.events.try_send(GenerationEvent::Started { input_tokens: 3 });
+                let _ = job.events.try_send(GenerationEvent::Finished {
+                    reason: FinishReason::Stop,
+                    input_tokens: 3,
+                    cached_tokens: 0,
+                    output_tokens: 0,
+                    elapsed_ms: 1.0,
+                    generation_elapsed_ms: 1.0,
+                    time_to_first_token_ms: 0.0,
+                });
+            }
+        });
+        let model = ServedModel::new(
+            "test-model",
+            ModelMetadata {
+                supports_prompt_logprobs: declared,
+                ..ModelMetadata::default()
+            },
+        );
+        let app = router(model, jobs, RouteConfig::default(), None);
+        let (status, _) = json_response(
+            app,
+            Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}],
+                           "prompt_logprobs": true, "max_completion_tokens": 0})
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "declared={declared:?}");
     }
 }
 
@@ -628,6 +942,117 @@ async fn score_options_are_explicit_normalized_request_fields() {
     }
 }
 
+/// The request the actor received, read back out of the response text that
+/// `recording_router` echoes. Either protocol carries it the same way.
+fn recorded_request(path: &str, body: &Value) -> Value {
+    let content = if path.ends_with("completions") {
+        &body["choices"][0]["message"]["content"]
+    } else {
+        &body["output"][0]["content"][0]["text"]
+    };
+    serde_json::from_str(content.as_str().expect("recording router echoes JSON"))
+        .expect("recorded request parses")
+}
+
+/// A numeric `reasoning_effort` is what DSv4.1's recipe takes (`1..=100`), so both protocols
+/// must carry it to the actor as the number it was sent as. Chat used to reject the body
+/// outright and Responses silently dropped the number, running the default budget.
+#[tokio::test]
+async fn numeric_reasoning_effort_reaches_the_engine_from_both_protocols() {
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": 50,
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "test-model",
+                "input": "hi",
+                "reasoning": {"effort": 50},
+            }),
+        ),
+    ] {
+        let (status, response) = json_response(
+            recording_router(1),
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {response}");
+        let recorded = recorded_request(path, &response);
+        assert_eq!(recorded["reasoning_effort"], json!(50), "{path}");
+    }
+}
+
+/// The Responses echo repeats the request, so a number must come back a number rather than
+/// a string or a null. A client reading its own request back must see what it sent.
+#[tokio::test]
+async fn responses_echoes_a_numeric_reasoning_effort_as_a_number() {
+    let (status, body) = json_response(
+        recording_router(1),
+        Request::post("/v1/responses")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "test-model",
+                    "input": "hi",
+                    "reasoning": {"effort": 50},
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["reasoning"]["effort"], json!(50));
+}
+
+/// The named levels keep working on both protocols; widening the wire type must not have
+/// turned them into numbers or dropped them.
+#[tokio::test]
+async fn named_reasoning_effort_still_reaches_the_engine_from_both_protocols() {
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "high",
+            }),
+        ),
+        (
+            "/v1/responses",
+            json!({
+                "model": "test-model",
+                "input": "hi",
+                "reasoning": {"effort": "high"},
+            }),
+        ),
+    ] {
+        let (status, response) = json_response(
+            recording_router(1),
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {response}");
+        assert_eq!(
+            recorded_request(path, &response)["reasoning_effort"],
+            json!("high"),
+            "{path}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn chat_completions_returns_reasoning_text_and_usage() {
     let request = Request::post("/v1/chat/completions")
@@ -720,11 +1145,13 @@ async fn models_lists_the_metadata_that_is_known() {
         "test-model",
         ModelMetadata {
             max_context_tokens: 131_072.try_into().ok(),
+            max_model_len: 131_072.try_into().ok(),
             max_output_tokens: 131_072.try_into().ok(),
             supports_vision: Some(false),
             supports_reasoning: Some(true),
             thinking_levels: Some(vec!["low".to_owned(), "high".to_owned()]),
             supports_prompt_caching: Some(true),
+            supports_prompt_logprobs: Some(false),
             input_modalities: Some(vec!["text".to_owned()]),
             ..ModelMetadata::default()
         },
@@ -743,14 +1170,25 @@ async fn models_lists_the_metadata_that_is_known() {
             "created": 0,
             "owned_by": "resin",
             "max_context_tokens": 131_072,
+            "max_model_len": 131_072,
             "max_output_tokens": 131_072,
             "supports_vision": false,
             "supports_reasoning": true,
             "thinking_levels": ["low", "high"],
             "supports_prompt_caching": true,
+            "supports_prompt_logprobs": false,
             "input_modalities": ["text"],
         }])
     );
+    // and an undeclared capability is not advertised at all
+    let (jobs, _receiver) = mpsc::channel(32);
+    let (status, body) = json_response(
+        router("test-model", jobs, RouteConfig::default(), None),
+        Request::get("/v1/models").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["data"][0].get("supports_prompt_logprobs").is_none());
 }
 
 #[tokio::test]
@@ -1062,6 +1500,49 @@ async fn failed_requests_never_return_partial_success() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// A client that stopped reading is not a server failure: every wire shape must say so, or a
+/// client that retries is told the engine broke.
+#[tokio::test]
+async fn a_stalled_client_is_not_told_the_server_failed() {
+    for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages"] {
+        for streaming in [false, true] {
+            let (jobs, mut receiver) = mpsc::channel(1);
+            let app = router("test-model", jobs, RouteConfig::default(), None);
+            let pending = tokio::spawn(app.oneshot(generation_request(path, streaming)));
+            let job = receiver.recv().await.unwrap();
+            job.events
+                .try_send(GenerationEvent::ClientTooSlow {
+                    message: "the client fell behind".to_owned(),
+                })
+                .unwrap();
+            drop(job);
+            let response = pending.await.unwrap().unwrap();
+            assert_eq!(
+                response.status(),
+                if streaming {
+                    StatusCode::OK
+                } else {
+                    // Not the server's failure: "try again" is the right answer.
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+                "{path}"
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("the client fell behind"), "{path}: {text}");
+            // Anthropic has no "your client stalled" type; `overloaded_error` is its "retry".
+            let kind = if path == "/v1/messages" {
+                "overloaded_error"
+            } else {
+                "client_too_slow"
+            };
+            assert!(text.contains(kind), "{path}: {text}");
+            assert!(!text.contains("server_error"), "{path}: {text}");
+            assert!(!text.contains("api_error"), "{path}: {text}");
         }
     }
 }
