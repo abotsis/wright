@@ -414,6 +414,90 @@ def test_custom_native_tool_events_preserve_arguments_and_identity(stream):
         assert not engine.poisoned and errors == []
 
 
+def test_v41_tool_id_is_distinct_in_next_http_turn():
+    backend = _byte_tokenizer()
+    backend.add_special_tokens(
+        [
+            "<｜User｜>",
+            "<｜System｜>",
+            "<｜Assistant｜>",
+            "<｜begin▁of▁sentence｜>",
+            "<｜end▁of▁sentence｜>",
+            "<think>",
+            "</think>",
+            "｜DSML｜",
+        ]
+    )
+    recipe = resin.recipe.get_native_recipe("deepseek_v41", backend)
+    response = (
+        'plan</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="lookup">\n'
+        '<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
+    )
+    tokens = backend.encode(response, add_special_tokens=False).ids
+
+    class ScriptedRunner:
+        def __init__(self):
+            self.positions = {}
+
+        def forward(self, plan):
+            output = []
+            for sequence_id in plan.sequence_ids:
+                position = self.positions.get(sequence_id, 0)
+                self.positions[sequence_id] = position + 1
+                output.append(tokens[position])
+            return forward_output(output)
+
+        def release(self, sequence_ids):
+            for sequence_id in sequence_ids:
+                self.positions.pop(sequence_id, None)
+
+    body = {
+        "model": "test",
+        "messages": [{"role": "user", "content": "Run lookup."}],
+        "max_tokens": len(tokens),
+        "reasoning_effort": "low",
+    }
+    with running_server(ScriptedRunner(), recipe) as (_, _, _, errors, base, _):
+        with post(base, json.dumps(body).encode()) as response:
+            choice = json.load(response)["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        message = choice["message"]
+        (first,) = message["tool_calls"]
+        assert first["function"]["name"] == "lookup"
+        assert json.loads(first["function"]["arguments"]) == {"city": "Paris"}
+
+        body["messages"] += [
+            message,
+            {
+                "role": "tool",
+                "tool_call_id": first["id"],
+                "content": "Result received.",
+            },
+        ]
+        body["stream"] = True
+        with post(base, json.dumps(body).encode()) as response:
+            events = [
+                line[6:]
+                for line in response.read().decode().splitlines()
+                if line.startswith("data: ")
+            ]
+        assert events[-1] == "[DONE]"
+        choices = [json.loads(event)["choices"][0] for event in events[:-1]]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        deltas = [
+            call for choice in choices for call in choice["delta"].get("tool_calls", [])
+        ]
+        (second,) = [call for call in deltas if "id" in call]
+        assert second["id"] != first["id"]
+        assert second["function"]["name"] == "lookup"
+        assert all(call["index"] == 0 for call in deltas)
+        assert json.loads(
+            "".join(call["function"]["arguments"] for call in deltas)
+        ) == {"city": "Paris"}
+        assert errors == []
+
+
 def test_dictionary_parser_events_are_rejected_without_poisoning_engine():
     class InvalidRecipe(Recipe):
         invalid = True

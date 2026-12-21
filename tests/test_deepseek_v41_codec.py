@@ -58,6 +58,13 @@ def test_v41_tool_grammar_preserves_namespaces_and_arguments(adapter):
     parsed = adapter.recipe.parse_response(ids, prompt=prompt)
     assert parsed["reasoning_content"] == "R:plan."
     assert parsed["content"] == "C:answer."
-    assert parsed["tool_calls"] == [
-        {"id": "call_0", "name": "ns::f", "arguments": '{"n": 1}'}
-    ]
+    (call,) = parsed["tool_calls"]
+    assert call["name"] == "ns::f"
+    assert call["arguments"] == '{"n": 1}'
+    prefix, _, suffix = call["id"].partition("_")
+    assert prefix == "call" and len(suffix) == 32
+    assert all(char in "0123456789abcdef" for char in suffix)
+    assert (
+        adapter.recipe.parse_response(ids, prompt=prompt)["tool_calls"][0]["id"]
+        != call["id"]
+    )
