@@ -129,6 +129,7 @@ fn conversation_request(
         messages,
         tools,
         max_output_tokens: Some(body.max_tokens),
+        clamp_output_to_context: false,
         temperature,
         top_p,
         top_k,
