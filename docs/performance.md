@@ -404,5 +404,5 @@ These results have no drafts. The four sizes ran on the same card, one after the
 
 ## Mistral-Large-4, 8 cards
 
-Wright 0.3.0 does not have new results for Mistral-Large-4. Refer to
+Wright 0.3.0 has no new throughput results for Mistral-Large-4. Refer to
 [`performance-0.2.0.md`](performance-0.2.0.md#mistral-large-4-8-cards).

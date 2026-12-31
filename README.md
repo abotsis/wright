@@ -72,7 +72,7 @@ It just felt Wright.
 | Model | Weights | Cards | Status | Tests |
 |---|---|---|---|---|
 | Qwen3.8-27B | FP8 safetensors | 1 | 🟢 Lab Ready | Throughput sweep, GPQA Diamond |
-| Mistral-Large-4 | `UD-Q4_K_XL` GGUF | 8 | 🟡 In Testing | Throughput sweep and GPQA Diamond on 155 of 198 questions, with Wright 0.2.0. Not tested again with Wright 0.3.0 |
+| Mistral-Large-4 | `UD-Q4_K_XL` GGUF | 8 | 🟡 In Testing | Throughput sweep with Wright 0.2.0; GPQA Diamond on all 198 questions with Wright 0.3.0 |
 | GLM-5.3-Flash | FP8 safetensors | 4 or 8 | 🟢 Lab Ready | Throughput sweep, GPQA Diamond |
 | DeepSeek-V4.1-Flash | FP4 and FP8 safetensors | 8 | 🟡 In Testing | Server check, throughput with 1 to 8 requests, GPQA Diamond |
 | Qwen3.5-9B | FP8 safetensors from a third party | 1 | 🟡 In Testing | Server check, throughput with 1 and 8 requests |
@@ -302,9 +302,17 @@ gave 15 passed, 1 failed, and 3 skipped checks.
 #### GPQA Diamond
 
 A run with high reasoning stopped after 155 of the 198 questions. The model got 142 of the 155
-correct (91.6%). The score of the full set is not measured yet. The run used `inspect_evals`
-0.27.0, temperature 1.0, top-p 0.95, a limit of 128,000 answer tokens, no drafts, and 3 requests
-at the same time. One answer reached the token limit.
+correct (91.6%). The run used `inspect_evals` 0.27.0, temperature 1.0, top-p 0.95, a limit of
+128,000 answer tokens, no drafts, and 3 requests at the same time. One answer reached the token
+limit.
+
+A run on 2026-12-30 completed the full set of 198 questions with high reasoning on Wright 0.3.0
+(`main` at `630b5c9`), on 8 cards. The model got 176 of the 195 questions that gave a final answer
+correct (90.3%); three answers reached the 128,000-token limit with no final answer (176 of 198,
+88.9%, if they count as wrong). The settings were the same, with 2 requests at the same time and
+131,072 tokens of server context. By domain: Physics 84 of 86 (97.7%), Chemistry 79 of 93
+(84.9%), Biology 13 of 19 (68.4%). The answers kept a median of 9,781 output tokens (mean
+19,123), and the run took 18.7 hours.
 
 ### GLM-5.3-Flash
 
@@ -750,9 +758,10 @@ DeepSeek-V4.1-Flash computes layers 20 to 39 only for the last 256 positions of 
 This is an approximation of the full model. To compute all positions in all layers, set `RESIN_DS41_REPLAY=0`
 before you start the server. Refer to [DeepSeek-V4.1-Flash](#deepseek-v41-flash).
 
-### Mistral-Large-4 was not tested again
+### Mistral-Large-4 has no new throughput results
 
-Wright 0.3.0 did not test Mistral-Large-4 again. Its results are from Wright 0.2.0. Refer to
+Wright 0.3.0 has no new throughput results for Mistral-Large-4; the throughput results are from
+Wright 0.2.0. The GPQA Diamond run used Wright 0.3.0. Refer to
 [Mistral-Large-4](#mistral-large-4).
 
 ## How to run it
@@ -1682,8 +1691,6 @@ uv run scripts/check_server.py http://127.0.0.1:8080 --output check.json
   the card, as GLM-5.3-Flash does, and not on the CPU.
 - **Less duplicate code between models.** The model packages repeat code, for example in the
   Mistral-Large-4 and GLM-5.3-Flash runners. Move the shared parts into common modules.
-- **Mistral-Large-4 GPQA Diamond.** Measure the full set of 198 questions. Refer to
-  [Mistral-Large-4](#mistral-large-4).
 
 ## Contributing
 
